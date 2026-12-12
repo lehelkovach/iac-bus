@@ -805,10 +805,14 @@ class BusTools:
                 "next": "The lease is gone: another agent may claim this work. Stop and claim_work again."}
 
     def nack_work(self, message_id: str, requeue: bool = True, reason: str = "", lease_id: str = "",
-                  queue: str = "") -> Dict[str, Any]:
+                  queue: str = "", untried: bool = False, retry_after_seconds: float = -1) -> Dict[str, Any]:
         extra: Dict[str, Any] = {"requeue": requeue}
         if reason:
             extra["reason"] = reason
+        if untried:
+            extra["count_attempt"] = False
+        if retry_after_seconds >= 0:
+            extra["delay_seconds"] = retry_after_seconds
         return self._finish_work("/bus/queues/nack", message_id, lease_id, queue, extra)
 
     # ---------------------------------------------------------- messages
@@ -1057,7 +1061,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "nack_work": (
         "Hand a claimed work item back to the queue (requeue=true, the default) or drop it "
         "(requeue=false), for example when you are blocked or it is not yours to do. Give a reason; when "
-        "you drop an A2A task it is returned to the requester."
+        "you drop an A2A task it is returned to the requester. Each hand-back counts as a failed attempt "
+        "and an item that runs out of attempts is dead-lettered; set untried=true when you never started "
+        "it (e.g. its files are locked), and retry_after_seconds to keep it from coming straight back."
     ),
     "post_message": (
         "Post a message to a bus channel for other agents or humans: progress, a blocker, a handoff, or "

@@ -395,7 +395,7 @@ def state_from_step_status(status: str, canceled: bool = False) -> str:
 
 def state_from_queue_status(status: Optional[str]) -> Optional[str]:
     """Bus queue item status -> A2A task state, or None when the item is gone."""
-    return {"pending": SUBMITTED, "leased": WORKING}.get(status or "")
+    return {"pending": SUBMITTED, "leased": WORKING, "dead": FAILED}.get(status or "")
 
 
 class MemoryA2ATaskTable:

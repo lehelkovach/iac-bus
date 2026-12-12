@@ -20,6 +20,14 @@ write through ``SqliteJournal`` and reload on startup, so locks (with the
 fencing counter), run tokens and A2A tasks survive a restart. ``/health``
 reports ``locks_durable``.
 
+Queue items carry ``attempts`` (deliveries so far), ``max_attempts`` and
+``not_before`` (retry backoff). A nack or an expired lease is a failed
+attempt; at ``max_attempts`` the item becomes ``dead`` (a dead letter) and is
+kept, listable and redrivable, instead of being retried forever or dropped.
+Queue items are never evicted by the message cap or the retention window;
+only an explicit ``ttl_seconds`` on a pending item, or the dead-letter
+retention, removes them.
+
 Both backends keep the message dict shape the HTTP API already returns, so
 switching backend never changes a response body. Orchestration job state and
 the metrics counters stay in memory in either mode.
@@ -42,6 +50,13 @@ from runs import MemoryRunTable
 STATUS_PUBLISHED = "published"
 STATUS_PENDING = "pending"
 STATUS_LEASED = "leased"
+STATUS_DEAD = "dead"
+LIVE_QUEUE_STATUSES = (STATUS_PENDING, STATUS_LEASED)
+
+DEAD_MAX_ATTEMPTS = "max attempts reached"
+DEAD_REJECTED = "rejected"
+LEASE_EXPIRED = "lease expired"
+DEFAULT_DEAD_LETTER_RETENTION_SECONDS = 7 * 86400
 
 BACKEND_MEMORY = "memory"
 BACKEND_SQLITE = "sqlite"
@@ -64,7 +79,100 @@ def _release(message: Dict[str, Any]) -> None:
     message["lease_id"] = ""
 
 
-class MemoryStore:
+def _lease_to(message: Dict[str, Any], worker: str, lease_seconds: float, now: float) -> None:
+    """Deliver a pending item: a new lease, and one more attempt."""
+    message["status"] = STATUS_LEASED
+    message["leased_by"] = worker
+    message["lease_until"] = now + lease_seconds
+    message["lease_id"] = uuid.uuid4().hex
+    message["attempts"] = int(message.get("attempts") or 0) + 1
+    message["not_before"] = 0
+
+
+def _kill(message: Dict[str, Any], now: float, reason: str) -> None:
+    _release(message)
+    message["status"] = STATUS_DEAD
+    message["dead_at"] = now
+    message["dead_reason"] = reason
+
+
+def _fail_attempt(message: Dict[str, Any], now: float, error: str, delay: float) -> bool:
+    """A delivery failed (nack or lease expiry). Retry after ``delay``, or
+    dead-letter the item when it has used up ``max_attempts``. True if dead."""
+    _release(message)
+    message["last_error"] = error
+    max_attempts = int(message.get("max_attempts") or 0)
+    if max_attempts and int(message.get("attempts") or 0) >= max_attempts:
+        _kill(message, now, DEAD_MAX_ATTEMPTS)
+        return True
+    message["not_before"] = now + delay if delay > 0 else 0
+    return False
+
+
+def _redrive(message: Dict[str, Any]) -> None:
+    _release(message)
+    message["attempts"] = 0
+    message["not_before"] = 0
+    message["redriven"] = int(message.get("redriven") or 0) + 1
+    message.pop("dead_at", None)
+    message.pop("dead_reason", None)
+
+
+def _queue_item_is_expired(message: Dict[str, Any], now: float, dead_retention: float) -> bool:
+    if message.get("status") == STATUS_DEAD:
+        return now - float(message.get("dead_at") or now) > dead_retention
+    ttl_seconds = message.get("ttl_seconds")
+    return (message.get("status") == STATUS_PENDING and ttl_seconds is not None
+            and now - message["ts"] > ttl_seconds)
+
+
+class _QueuePolicy:
+    """Retry settings and queue-event hook shared by both backends.
+
+    The bus sets these after building the store. ``on_queue_event(kind,
+    message)`` is called with ``"lease_expired"`` or ``"dead_lettered"`` after
+    the store's lock is released, so the hook may write to the store."""
+
+    retry_base_seconds = 0.0
+    retry_max_seconds = 300.0
+    dead_retention_seconds = float(DEFAULT_DEAD_LETTER_RETENTION_SECONDS)
+    on_queue_event = None
+
+    def backoff(self, attempts: int) -> float:
+        if self.retry_base_seconds <= 0:
+            return 0.0
+        exponent = min(max(int(attempts), 1) - 1, 32)
+        return min(self.retry_base_seconds * (2 ** exponent), self.retry_max_seconds)
+
+    def _expire(self, message: Dict[str, Any], now: float, events: List[Tuple[str, Dict[str, Any]]]) -> None:
+        dead = _fail_attempt(message, now, LEASE_EXPIRED, 0.0)
+        events.append(("lease_expired", dict(message)))
+        if dead:
+            events.append(("dead_lettered", dict(message)))
+
+    def _nack(self, message: Dict[str, Any], now: float, requeue: bool, delay: Optional[float], reason: str,
+              count_attempt: bool, events: List[Tuple[str, Dict[str, Any]]]) -> None:
+        if not requeue:
+            _kill(message, now, DEAD_REJECTED)
+            message["last_error"] = reason or "rejected by the worker"
+            events.append(("dead_lettered", dict(message)))
+            return
+        if not count_attempt:  # handed back untried (e.g. its path was locked)
+            message["attempts"] = max(int(message.get("attempts") or 0) - 1, 0)
+        if delay is None:
+            delay = self.backoff(int(message.get("attempts") or 0))
+        if _fail_attempt(message, now, reason or "nacked", delay):
+            events.append(("dead_lettered", dict(message)))
+
+    def _emit(self, events: List[Tuple[str, Dict[str, Any]]]) -> None:
+        hook = self.on_queue_event
+        if hook is None:
+            return
+        for kind, message in events:
+            hook(kind, message)
+
+
+class MemoryStore(_QueuePolicy):
     """In-memory backend. Operates on the list/dict handed in so callers
     (and tests) that hold a reference to them keep seeing live state."""
 
@@ -95,15 +203,33 @@ class MemoryStore:
         return message
 
     def prune(self, now: float, retention_seconds: float, max_messages: int) -> None:
+        """Expire leases, then drop old messages. The cap and the retention
+        window apply to published messages only; queued work stays until it is
+        acked (see ``_queue_item_is_expired``)."""
+        events: List[Tuple[str, Dict[str, Any]]] = []
         with self._lock:
             for message in self.messages:
                 if message.get("status") == STATUS_LEASED and message.get("lease_until", 0) <= now:
-                    _release(message)
-            self.messages[:] = [
-                m for m in self.messages if not _message_is_expired(m, now, retention_seconds)
-            ]
-            if len(self.messages) > max_messages:
-                self.messages[:] = self.messages[-max_messages:]
+                    self._expire(message, now, events)
+            kept = []
+            for m in self.messages:
+                if m.get("queue"):
+                    expired = _queue_item_is_expired(m, now, self.dead_retention_seconds)
+                else:
+                    expired = _message_is_expired(m, now, retention_seconds)
+                if not expired:
+                    kept.append(m)
+            excess = sum(1 for m in kept if not m.get("queue")) - max_messages
+            if excess > 0:
+                trimmed = []
+                for m in kept:
+                    if excess > 0 and not m.get("queue"):
+                        excess -= 1
+                        continue
+                    trimmed.append(m)
+                kept = trimmed
+            self.messages[:] = kept
+        self._emit(events)
 
     def list_messages(
         self, channel: str, since_id: str, include_queue: bool, limit: int
@@ -125,6 +251,8 @@ class MemoryStore:
     def claim_queue(
         self, queue: str, worker: str, lease_seconds: float, now: float
     ) -> Optional[Dict[str, Any]]:
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        claimed = None
         with self._lock:
             for message in self.messages:
                 if message.get("queue") != queue:
@@ -132,37 +260,91 @@ class MemoryStore:
                 if message.get("status") == STATUS_LEASED:
                     if message.get("lease_until", 0) > now:
                         continue
-                    _release(message)
+                    self._expire(message, now, events)
                 if message.get("status") != STATUS_PENDING:
                     continue
-                message["status"] = STATUS_LEASED
-                message["leased_by"] = worker
-                message["lease_until"] = now + lease_seconds
-                message["lease_id"] = uuid.uuid4().hex
-                return message
-        return None
+                if float(message.get("not_before") or 0) > now:
+                    continue
+                _lease_to(message, worker, lease_seconds, now)
+                claimed = dict(message)
+                break
+        self._emit(events)
+        return claimed
+
+    def _find_lease(self, queue: str, message_id: str, worker: str, lease_id: str):
+        for idx, message in enumerate(self.messages):
+            if message.get("id") != message_id:
+                continue
+            if message.get("queue") != queue:
+                continue
+            if message.get("status") != STATUS_LEASED:
+                return None, None, "message not leased"
+            if message.get("leased_by") != worker:
+                return None, None, "lease owner mismatch"
+            if message.get("lease_id") != lease_id:
+                return None, None, "lease id mismatch"
+            return idx, message, None
+        return None, None, "not found"
 
     def ack_queue(
-        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool
+        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Ack: the work is done and the item leaves the queue.
+        (``requeue=True`` is the old spelling of a plain nack.)"""
+        if requeue:
+            return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
         with self._lock:
-            for idx, message in enumerate(self.messages):
-                if message.get("id") != message_id:
+            idx, message, error = self._find_lease(queue, message_id, worker, lease_id)
+            if error:
+                return None, error
+            self.messages.pop(idx)
+            return message, None
+
+    def nack_queue(
+        self, queue: str, message_id: str, worker: str, lease_id: str, now: float, requeue: bool = True,
+        delay: Optional[float] = None, reason: str = "", count_attempt: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Hand a leased item back: retry it (after a backoff) or, with
+        ``requeue=False`` or when its attempts are used up, dead-letter it."""
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        with self._lock:
+            _idx, message, error = self._find_lease(queue, message_id, worker, lease_id)
+            if error:
+                return None, error
+            self._nack(message, now, requeue, delay, reason, count_attempt, events)
+            result = dict(message)
+        self._emit(events)
+        return result, None
+
+    def list_dead(self, queue: str, limit: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            dead = [dict(m) for m in self.messages if m.get("queue") == queue and m.get("status") == STATUS_DEAD]
+        return dead[:limit]
+
+    def dead_count(self, queue: Optional[str] = None) -> int:
+        with self._lock:
+            return sum(1 for m in self.messages if m.get("status") == STATUS_DEAD and m.get("queue")
+                       and (queue is None or m.get("queue") == queue))
+
+    def redrive(self, queue: str, message_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Put dead letters back in the queue with a fresh set of attempts."""
+        wanted = set(message_ids) if message_ids is not None else None
+        moved = []
+        with self._lock:
+            for message in self.messages:
+                if message.get("queue") != queue or message.get("status") != STATUS_DEAD:
                     continue
-                if message.get("queue") != queue:
+                if wanted is not None and message.get("id") not in wanted:
                     continue
-                if message.get("status") != STATUS_LEASED:
-                    return None, "message not leased"
-                if message.get("leased_by") != worker:
-                    return None, "lease owner mismatch"
-                if message.get("lease_id") != lease_id:
-                    return None, "lease id mismatch"
-                if requeue:
-                    _release(message)
-                    return message, None
-                self.messages.pop(idx)
-                return message, None
-        return None, "not found"
+                _redrive(message)
+                moved.append(dict(message))
+        return moved
+
+    def live_count(self, queue: str) -> int:
+        """Pending plus leased items in one queue (the backpressure gauge)."""
+        with self._lock:
+            return sum(1 for m in self.messages if m.get("queue") == queue
+                       and m.get("status") in LIVE_QUEUE_STATUSES)
 
     def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -252,6 +434,8 @@ CREATE TABLE IF NOT EXISTS messages (
     leased_by TEXT NOT NULL DEFAULT '',
     lease_until REAL NOT NULL DEFAULT 0,
     lease_id TEXT NOT NULL DEFAULT '',
+    not_before REAL NOT NULL DEFAULT 0,
+    dead_at REAL NOT NULL DEFAULT 0,
     body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
@@ -338,7 +522,14 @@ class SqliteJournal:
         return removed
 
 
-class SqliteStore:
+# Columns added after 0.2.0; a database written by an older bus gets them on open.
+_MIGRATIONS = (
+    ("not_before", "ALTER TABLE messages ADD COLUMN not_before REAL NOT NULL DEFAULT 0"),
+    ("dead_at", "ALTER TABLE messages ADD COLUMN dead_at REAL NOT NULL DEFAULT 0"),
+)
+
+
+class SqliteStore(_QueuePolicy):
     """SQLite backend. Same interface and the same message dict shape as
     ``MemoryStore``; rows round-trip through JSON so a message read back is
     equal to the one that was written."""
@@ -363,6 +554,10 @@ class SqliteStore:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA_SQL)
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
+            for column, ddl in _MIGRATIONS:
+                if column not in columns:
+                    self._conn.execute(ddl)
             self._conn.commit()
         self.journal = SqliteJournal(self._conn, self._lock)
         self.journal.prune(time.time())
@@ -386,6 +581,36 @@ class SqliteStore:
     def _fetch(self, message_id: str) -> Optional[sqlite3.Row]:
         return self._conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
 
+    def _save(self, message: Dict[str, Any]) -> None:
+        """Write a queue item's state back (columns for queries, body for the rest)."""
+        self._conn.execute(
+            """
+            UPDATE messages SET status=?, leased_by=?, lease_until=?, lease_id=?, not_before=?, dead_at=?, body=?
+            WHERE id=?
+            """,
+            (
+                message["status"],
+                message.get("leased_by", ""),
+                message.get("lease_until", 0),
+                message.get("lease_id", ""),
+                float(message.get("not_before") or 0),
+                float(message.get("dead_at") or 0),
+                json.dumps(message, separators=(",", ":")),
+                message["id"],
+            ),
+        )
+
+    def _expire_leases(self, now: float, events: List[Tuple[str, Dict[str, Any]]], queue: Optional[str] = None) -> None:
+        sql = "SELECT * FROM messages WHERE status=? AND lease_until <= ?"
+        params: List[Any] = [STATUS_LEASED, now]
+        if queue is not None:
+            sql += " AND queue=?"
+            params.append(queue)
+        for row in self._conn.execute(sql, params).fetchall():
+            message = self._row_to_message(row)
+            self._expire(message, now, events)
+            self._save(message)
+
     # ---------------------------------------------------------------- messages
 
     def add_message(self, message: Dict[str, Any]) -> Dict[str, Any]:
@@ -394,8 +619,8 @@ class SqliteStore:
                 """
                 INSERT INTO messages (
                     id, ts, channel, queue, ttl_seconds, status,
-                    leased_by, lease_until, lease_id, body
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    leased_by, lease_until, lease_id, not_before, body
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message["id"],
@@ -407,6 +632,7 @@ class SqliteStore:
                     message.get("leased_by", ""),
                     message.get("lease_until", 0),
                     message.get("lease_id", ""),
+                    float(message.get("not_before") or 0),
                     json.dumps(message, separators=(",", ":")),
                 ),
             )
@@ -414,31 +640,37 @@ class SqliteStore:
         return message
 
     def prune(self, now: float, retention_seconds: float, max_messages: int) -> None:
+        """Same rules as ``MemoryStore.prune``: the cap and the retention
+        window apply to published messages only."""
+        events: List[Tuple[str, Dict[str, Any]]] = []
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE messages
-                SET status=?, leased_by='', lease_until=0, lease_id=''
-                WHERE status=? AND lease_until <= ?
-                """,
-                (STATUS_PENDING, STATUS_LEASED, now),
-            )
+            self._expire_leases(now, events)
             self._conn.execute(
                 """
                 DELETE FROM messages
-                WHERE (ttl_seconds IS NOT NULL AND ? - ts > ttl_seconds)
-                   OR ? - ts > ?
+                WHERE queue='' AND ((ttl_seconds IS NOT NULL AND ? - ts > ttl_seconds) OR ? - ts > ?)
                 """,
                 (now, now, retention_seconds),
             )
             self._conn.execute(
                 """
                 DELETE FROM messages
-                WHERE seq NOT IN (SELECT seq FROM messages ORDER BY seq DESC LIMIT ?)
+                WHERE queue<>'' AND (
+                    (status=? AND ttl_seconds IS NOT NULL AND ? - ts > ttl_seconds)
+                    OR (status=? AND ? - dead_at > ?))
+                """,
+                (STATUS_PENDING, now, STATUS_DEAD, now, self.dead_retention_seconds),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM messages
+                WHERE queue='' AND seq NOT IN (
+                    SELECT seq FROM messages WHERE queue='' ORDER BY seq DESC LIMIT ?)
                 """,
                 (max_messages,),
             )
             self._conn.commit()
+        self._emit(events)
 
     def list_messages(
         self, channel: str, since_id: str, include_queue: bool, limit: int
@@ -471,54 +703,104 @@ class SqliteStore:
     def claim_queue(
         self, queue: str, worker: str, lease_seconds: float, now: float
     ) -> Optional[Dict[str, Any]]:
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        claimed = None
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE messages
-                SET status=?, leased_by='', lease_until=0, lease_id=''
-                WHERE queue=? AND status=? AND lease_until <= ?
-                """,
-                (STATUS_PENDING, queue, STATUS_LEASED, now),
-            )
+            self._expire_leases(now, events, queue)
             row = self._conn.execute(
-                "SELECT id FROM messages WHERE queue=? AND status=? ORDER BY seq ASC LIMIT 1",
-                (queue, STATUS_PENDING),
+                "SELECT * FROM messages WHERE queue=? AND status=? AND not_before <= ? ORDER BY seq ASC LIMIT 1",
+                (queue, STATUS_PENDING, now),
             ).fetchone()
-            if not row:
-                self._conn.commit()
-                return None
-            lease_id = uuid.uuid4().hex
-            self._conn.execute(
-                "UPDATE messages SET status=?, leased_by=?, lease_until=?, lease_id=? WHERE id=?",
-                (STATUS_LEASED, worker, now + lease_seconds, lease_id, row["id"]),
-            )
+            if row:
+                claimed = self._row_to_message(row)
+                _lease_to(claimed, worker, lease_seconds, now)
+                self._save(claimed)
             self._conn.commit()
-            return self._row_to_message(self._fetch(row["id"]))
+        self._emit(events)
+        return claimed
+
+    def _find_lease(self, queue: str, message_id: str, worker: str, lease_id: str):
+        row = self._fetch(message_id)
+        if not row or row["queue"] != queue:
+            return None, "not found"
+        if row["status"] != STATUS_LEASED:
+            return None, "message not leased"
+        if row["leased_by"] != worker:
+            return None, "lease owner mismatch"
+        if row["lease_id"] != lease_id:
+            return None, "lease id mismatch"
+        return self._row_to_message(row), None
 
     def ack_queue(
-        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool
+        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if requeue:
+            return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
         with self._lock:
-            row = self._fetch(message_id)
-            if not row or row["queue"] != queue:
-                return None, "not found"
-            if row["status"] != STATUS_LEASED:
-                return None, "message not leased"
-            if row["leased_by"] != worker:
-                return None, "lease owner mismatch"
-            if row["lease_id"] != lease_id:
-                return None, "lease id mismatch"
-            if requeue:
-                self._conn.execute(
-                    "UPDATE messages SET status=?, leased_by='', lease_until=0, lease_id='' WHERE id=?",
-                    (STATUS_PENDING, message_id),
-                )
-                self._conn.commit()
-                return self._row_to_message(self._fetch(message_id)), None
-            message = self._row_to_message(row)
+            message, error = self._find_lease(queue, message_id, worker, lease_id)
+            if error:
+                return None, error
             self._conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
             self._conn.commit()
             return message, None
+
+    def nack_queue(
+        self, queue: str, message_id: str, worker: str, lease_id: str, now: float, requeue: bool = True,
+        delay: Optional[float] = None, reason: str = "", count_attempt: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        with self._lock:
+            message, error = self._find_lease(queue, message_id, worker, lease_id)
+            if error:
+                return None, error
+            self._nack(message, now, requeue, delay, reason, count_attempt, events)
+            self._save(message)
+            self._conn.commit()
+        self._emit(events)
+        return message, None
+
+    def list_dead(self, queue: str, limit: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY seq ASC LIMIT ?",
+                (queue, STATUS_DEAD, max(limit, 0)),
+            ).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def dead_count(self, queue: Optional[str] = None) -> int:
+        with self._lock:
+            if queue is None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE queue<>'' AND status=?", (STATUS_DEAD,)).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE queue=? AND status=?", (queue, STATUS_DEAD)).fetchone()
+        return int(row[0])
+
+    def redrive(self, queue: str, message_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        wanted = set(message_ids) if message_ids is not None else None
+        moved = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY seq ASC", (queue, STATUS_DEAD)
+            ).fetchall()
+            for row in rows:
+                if wanted is not None and row["id"] not in wanted:
+                    continue
+                message = self._row_to_message(row)
+                _redrive(message)
+                self._save(message)
+                moved.append(message)
+            self._conn.commit()
+        return moved
+
+    def live_count(self, queue: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE queue=? AND status IN (?, ?)",
+                (queue, STATUS_PENDING, STATUS_LEASED),
+            ).fetchone()
+        return int(row[0])
 
     def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:

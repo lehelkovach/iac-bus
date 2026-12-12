@@ -280,6 +280,15 @@ def test_nack_reports_lease_mismatch():
     out = _tools(s).nack_work("M1", lease_id="bad", queue="work")
     assert out == {"ok": False, "message_id": "M1", "error": "lease id mismatch"}
     assert s.calls[0]["json"]["requeue"] is True
+    assert "count_attempt" not in s.calls[0]["json"] and "delay_seconds" not in s.calls[0]["json"]
+
+
+def test_nack_can_hand_back_untried_work_later():
+    s = FakeSession()
+    s.reply("POST", "/bus/queues/nack", 200, {"success": True, "message": {"id": "M1", "status": "pending"}})
+    _tools(s).nack_work("M1", lease_id="L", queue="work", reason="path busy", untried=True, retry_after_seconds=30)
+    sent = s.calls[0]["json"]
+    assert sent["count_attempt"] is False and sent["delay_seconds"] == 30 and sent["reason"] == "path busy"
 
 
 # ----------------------------------------------------------- messages, status

@@ -144,20 +144,54 @@ curl "http://127.0.0.1:8091/bus/messages?channel=ops&limit=100&wait_seconds=10" 
 
 ### Queues: POST /bus/queues/claim, /ack, /nack, /renew
 `claim {"queue", "worker", "lease_seconds"?}` leases the oldest pending item
-(`204` when empty). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
+that is due (`204` when none is). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
 removes it (`result` becomes an A2A artifact). `nack {..., "requeue": true|false,
-"reason"?}` hands it back or drops it. `renew {"queue", "message_id", "worker",
+"reason"?, "delay_seconds"?, "count_attempt"?}` hands it back (see below) or,
+with `requeue: false`, dead-letters it. `renew {"queue", "message_id", "worker",
 "lease_id", "lease_seconds"?}` extends a live lease and returns the new
 `lease_until`; `409` when the lease expired or the worker or lease id does not
 match, `404` when the message is gone. The runner and the bridge renew every
 third of the lease while a task runs; the MCP tool is `renew_work`.
+
+**Attempts, backoff and dead letters.** Every queue item carries `attempts`
+(deliveries so far), `max_attempts` (from the post body, else
+`BUS_QUEUE_MAX_ATTEMPTS`, default 10; `0` means no limit) and `not_before`.
+Each claim is an attempt. A nack, or a lease that expires, fails the attempt:
+the item is retried, or, once `attempts` reaches `max_attempts`, it becomes a
+**dead letter** (`status: "dead"`, with `dead_reason` `max attempts reached` or
+`rejected`, and `last_error`, the nack reason or `lease expired`). Dead letters
+are never claimed again and never silently dropped; each one is announced on
+channel `queues` as `queue.dead_lettered`, and an A2A task it carried fails.
+
+- A nack retries after `delay_seconds` if given, else after
+  `BUS_QUEUE_RETRY_BASE_SECONDS` × 2^(attempts−1), capped at
+  `BUS_QUEUE_RETRY_MAX_SECONDS` (base `0`, the default, retries at once).
+  An expired lease is retried at once; the lease was the wait.
+- `count_attempt: false` hands back work that was never tried (for example,
+  its files were locked), so contention does not walk good work toward the
+  dead-letter limit. The A2A bridge does this on a busy path; the MCP tool is
+  `nack_work(untried=true, retry_after_seconds=...)`.
+- A late ack from a worker whose lease expired is refused (`409`, or `404`
+  once the redelivered item was acked): the lease id is the queue's fence.
+
+`GET /bus/queues/dead?queue=<q>&limit=<n>` lists dead letters (`{"queue",
+"messages", "count"}`). `POST /bus/queues/redrive {"queue", "message_ids"?}`
+returns them (all, or the named ones) to the queue with `attempts` reset and
+`redriven` counted. Both need the queue in the caller's grants.
+
+**Queued work is not evicted.** `BUS_MAX_MESSAGES` and `BUS_RETENTION_SECONDS`
+apply to published messages only, so lock events and chatter cannot push work
+out of a queue. A pending item expires only by its own `ttl_seconds`; dead
+letters are kept for `BUS_DEAD_LETTER_RETENTION_SECONDS`. A queue holding
+`BUS_QUEUE_MAX_ITEMS` pending + leased items refuses new work with `429`
+(`queue full`) instead.
 
 ### GET /health
 Returns health plus ops gauges. Does not require authentication.
 Always includes `status=ok` when the process is serving.
 
 Fields include: `uptime_seconds`, `messages_retained`, `queue_pending_count`,
-`queue_leased_count`, `jobs_active`, `locks_held`, `locks_durable`, `version`,
+`queue_leased_count`, `queue_dead_count`, `jobs_active`, `locks_held`, `locks_durable`, `version`,
 `git_sha`, `process_rss_bytes`.
 
 Example:
@@ -169,7 +203,8 @@ curl "http://127.0.0.1:8091/health"
 JSON metrics for tuning and live debug. Does not require authentication.
 
 - counters: `messages_posted`, `messages_polled`, `queue_claims`, `queue_acks`,
-  `queue_nacks`, `queue_renews`, `orchestration_jobs`, `orchestration_dispatches`,
+  `queue_nacks`, `queue_renews`, `queue_lease_expiries`, `queue_dead_lettered`,
+  `queue_redriven`, `queue_full_refusals`, `orchestration_jobs`, `orchestration_dispatches`,
   `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
   `locks_expired`
 - gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`
@@ -404,6 +439,11 @@ locks are released (`lock.released` events). Returns `locks_released`.
 | `BUS_MAX_MESSAGES` | `500` | Max retained messages |
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
 | `BUS_WAIT_SECONDS_MAX` | `30` | Cap for long-poll and lock `wait_seconds` |
+| `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
+| `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
+| `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |
+| `BUS_QUEUE_MAX_ITEMS` | `10000` | Pending + leased items per queue before new work gets `429` (`0` = no limit) |
+| `BUS_DEAD_LETTER_RETENTION_SECONDS` | `604800` | How long dead letters are kept |
 | `BUS_LOCK_TTL_DEFAULT_SECONDS` | `300` | Lock lease when `ttl_seconds` is omitted |
 | `BUS_LOCK_TTL_MAX_SECONDS` | `3600` | Cap for lock `ttl_seconds` |
 | `BUS_RUN_TTL_DEFAULT_SECONDS` | `3600` | Run expiry after last use when `run_ttl_seconds` is omitted |
@@ -422,7 +462,8 @@ locks are released (`lock.released` events). Returns `locks_released`.
 ## Runtime Behavior
 - Messages are pruned on insert and on read.
 - Retention is enforced by time (`BUS_RETENTION_SECONDS`) and size
-  (`BUS_MAX_MESSAGES`).
+  (`BUS_MAX_MESSAGES`) on published messages. Queue items leave only by ack,
+  their own `ttl_seconds`, or dead-letter retention.
 - `limit` is capped at `200`.
 - `since_id` returns messages strictly after the matching ID if found; if the
   ID is not present, all messages for the query are returned.
@@ -603,6 +644,11 @@ python3 -m venv venv
 ./venv/bin/pytest
 ```
 
+`scripts/swarm_harness.py` drives a bus with many agents at once and checks
+that every item is done exactly once (see README, "Swarm harness").
+`tests/test_swarm.py` runs it with 8 agents against a real bus process, on
+both stores.
+
 ## Troubleshooting
 - `401 Unauthorized`: check `BUS_API_TOKEN` and the `Authorization` header.
 - `400 message required`: ensure the POST body includes a non-empty `message`.
@@ -639,7 +685,8 @@ All items below are **Planned** unless explicitly marked otherwise.
 - Roles and hierarchy for supervisor/subordinate agents
 - Agent-purpose declaration (`dispatcher`, `coder`, `reviewer`, `observer`)
 - Directed routing and group addressing
-- Work leasing and acknowledgements
+- Work leasing and acknowledgements (**Done**: leases, renew, retries with
+  backoff, dead letters and redrive)
 - Conversation threads
 
 ### Source and Medium Awareness
