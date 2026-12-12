@@ -143,8 +143,9 @@ curl "http://127.0.0.1:8091/bus/messages?channel=ops&limit=100&wait_seconds=10" 
 ```
 
 ### Queues: POST /bus/queues/claim, /ack, /nack, /renew
-`claim {"queue", "worker", "lease_seconds"?}` leases the oldest pending item
-that is due (`204` when none is). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
+`claim {"queue", "worker", "lease_seconds"?, "wait_seconds"?}` leases the
+highest-priority pending item that is due, oldest first among equals (`204`
+when none is; see **Priority** and **Long-poll claims** below). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
 removes it (`result` becomes an A2A artifact). `nack {..., "requeue": true|false,
 "reason"?, "delay_seconds"?, "count_attempt"?}` hands it back (see below) or,
 with `requeue: false`, dead-letters it. `renew {"queue", "message_id", "worker",
@@ -185,6 +186,33 @@ out of a queue. A pending item expires only by its own `ttl_seconds`; dead
 letters are kept for `BUS_DEAD_LETTER_RETENTION_SECONDS`. A queue holding
 `BUS_QUEUE_MAX_ITEMS` pending + leased items refuses new work with `429`
 (`queue full`) instead.
+
+**Priority.** A queue item's `priority` is an integer from -100 to 100
+(default 0; anything else is `400`). A claim takes the highest-priority item
+that is due and routed to the caller, oldest first among equals. Priority
+never changes after the post: a nacked, expired, dead-lettered or redriven
+item keeps it and its place. An item backing off after a nack does not block
+lower-priority work that is ready. Orchestration steps carry their
+`priority` onto their queue items (clamped to the range). SQLite keeps it in
+a `priority` column with an index on `(queue, status, priority DESC, seq)`;
+older database files get the column on open, filled from the stored body.
+
+**Long-poll claims.** With `wait_seconds` (number, default `0`, capped at
+`BUS_WAIT_SECONDS_MAX`) a claim that finds nothing the caller may take blocks
+until something it may take turns up, then returns it (`200`), or returns
+`204` when the wait ends. It wakes for a post to the queue, a nack (at once,
+or when its `delay_seconds` is up), a lease that runs out, a redrive, and a
+re-address to the caller; an item routed to someone else neither wakes nor
+satisfies it. Waiters are served one item each in the order they started
+waiting, so one new item wakes exactly one waiter and the rest keep waiting
+(no thundering herd). Nothing is reserved: a claim without `wait_seconds` can
+still take an item first, and every hand-off is an ordinary claim (one lease,
+one attempt). Ending a run releases its waits (`204`). A waiter whose client
+has gone away can still be handed an item; its lease then runs out and the
+item is redelivered, like any claim whose reply is lost. `/health` reports
+`queue_claim_waiters`. Clock-driven wake-ups (a lease or a backoff ending) are
+checked by the longest-waiting caller on each queue, at the due time and at
+least every `BUS_CLAIM_WAIT_TICK_SECONDS` (default 1).
 
 **Directed routing.** A message or queue item may carry `recipient` and/or
 `group`; reads and claims honour them.
@@ -238,10 +266,13 @@ JSON metrics for tuning and live debug. Does not require authentication.
 
 - counters: `messages_posted`, `messages_polled`, `queue_claims`, `queue_acks`,
   `queue_nacks`, `queue_renews`, `queue_lease_expiries`, `queue_dead_lettered`,
-  `queue_redriven`, `queue_full_refusals`, `orchestration_jobs`, `orchestration_dispatches`,
+  `queue_redriven`, `queue_full_refusals`, `queue_claim_requests`, `queue_claim_waits`,
+  `queue_claim_wait_timeouts`, `queue_claim_handoffs` (items handed to a waiting claim),
+  `orchestration_jobs`, `orchestration_dispatches`,
   `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
   `locks_expired`
-- gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`
+- gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`,
+  `runs_active`, `claim_waiters`
 - timers: rolling averages `post_latency_ms_avg`, `poll_latency_ms_avg`,
   `claim_latency_ms_avg`
 
@@ -421,7 +452,10 @@ ends the agent's run (releasing its locks). The agent never receives the
 shared token. Options: `--model`, `--allow` (extra tool permissions),
 `--agent-timeout`, `--lease` (renewed while the agent runs), `--once`, `--max-items`,
 `--group` (repeatable, or `RUNNER_GROUPS`: the runner's run joins these
-routing groups, so it also takes work addressed to them).
+routing groups, so it also takes work addressed to them). When idle it
+long-polls its claims (`--wait`, default 25 s, split across its queues)
+instead of polling; against a bus that answers at once it falls back to
+sleeping `--poll` seconds between passes.
 
 #### Outbound bridge (`scripts/a2a_bridge.py`)
 Claims items from every registered agent's `outbound_queue`, locks the item's
@@ -475,7 +509,8 @@ locks are released (`lock.released` events). Returns `locks_released`.
 | `BUS_API_TOKEN` | empty | Bearer token |
 | `BUS_MAX_MESSAGES` | `500` | Max retained messages |
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
-| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for long-poll and lock `wait_seconds` |
+| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` on message reads, claims and lock acquires |
+| `BUS_CLAIM_WAIT_TICK_SECONDS` | `1` | A long-polling claim re-checks its queue at least this often (safety net; wake-ups are event-driven) |
 | `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
 | `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
 | `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |

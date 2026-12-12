@@ -66,7 +66,10 @@
         },
         "priority": {
           "type": "integer",
-          "default": 0
+          "minimum": -100,
+          "maximum": 100,
+          "default": 0,
+          "description": "Queue items: claims take the highest priority first, oldest first among equals. Kept through nacks, lease expiry, dead letters and redrive."
         },
         "headers": {
           "type": "object"
@@ -208,7 +211,9 @@
           "type": "string"
         },
         "priority": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": -100,
+          "maximum": 100
         },
         "headers": {
           "type": "object"
@@ -404,6 +409,12 @@
         "lease_seconds": {
           "type": "number",
           "minimum": 1
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Long-poll: block up to this long (capped at BUS_WAIT_SECONDS_MAX) for an item this caller may claim; 204 when none arrives."
         }
       },
       "additionalProperties": false

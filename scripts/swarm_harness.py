@@ -34,6 +34,19 @@ also hands items to particular agents:
 No routed item may ever be delivered to an agent outside its audience, and
 each must still be done exactly once.
 
+Agents long-poll for work (``wait_seconds`` on the claim) instead of
+polling; ``wait_seconds=0`` restores polling (a 20 ms sleep after an empty
+claim) for comparison. Every claim call is counted: the report gives calls
+per item, empty claims, and the calls made during an ``idle_seconds`` phase
+in which the agents are started before the lead has posted anything.
+
+With ``urgent`` set, the lead posts that many urgent items (priority 9)
+halfway through. Every one must be handed out before any lower-priority item
+that was still waiting then (items already claimed, i.e. in-flight work, do
+not count). The check compares the bus's claim times (``lease_until`` minus
+the lease) with the lead's clock when its posts returned, so it assumes the
+harness and the bus share a clock (true for the default local bus).
+
 The run passes when every good item has exactly one effect and exactly one
 successful ack, every poison item is in the dead-letter list, no two agents
 were ever inside one path at once, at least one lock conflict was refused,
@@ -148,7 +161,8 @@ class Swarm:
     def __init__(self, url: str, token: str, agents: int = 8, items: int = 120, paths: int = 3, poison: int = 4,
                  crashers: int = 1, zombies: int = 1, lease_seconds: float = 2.0, max_attempts: int = 3,
                  work_seconds: float = 0.02, timeout: float = 90.0, repo: str = "swarm", direct: int = 0,
-                 grouped: int = 0, group_size: int = 3, unroutable: int = 0):
+                 grouped: int = 0, group_size: int = 3, unroutable: int = 0, wait_seconds: float = 2.0,
+                 idle_seconds: float = 0.0, urgent: int = 0, urgent_priority: int = 9):
         if crashers + zombies >= agents:
             raise ValueError("at least one well-behaved agent is needed")
         routing = direct or grouped or unroutable
@@ -192,6 +206,17 @@ class Swarm:
         self.rerouted: set = set()
         self.pre_reroute_deliveries: Dict[str, int] = {}
         self.buses: Dict[int, Bus] = {}
+        # Long-poll and priority.
+        self.wait_seconds, self.idle_seconds = wait_seconds, idle_seconds
+        self.n_urgent, self.urgent_priority = urgent, urgent_priority
+        self.claim_calls = 0
+        self.empty_claims = 0
+        self.idle_claim_calls = 0
+        self.enqueue_started = False
+        self.first_claimed: Dict[str, float] = {}  # item id -> bus time of its first delivery
+        self.urgent_items: set = set()
+        self.urgent_posted_at: Optional[float] = None
+        self.work_seconds_taken: Optional[float] = None
 
     # ------------------------------------------------------------------ setup
     def name(self, index: int) -> str:
@@ -262,6 +287,21 @@ class Swarm:
         if kind == "unroutable":
             self.unroutable_items.add(item_id)
 
+    def post_urgent(self) -> None:
+        """Urgent work arrives while the swarm is busy with older, lower-priority items."""
+        for k in range(self.n_urgent):
+            body = {"item": f"urgent-{k}", "path": f"src/mod{k % self.n_paths}.py", "poison": False}
+            resp = self.lead.post("/bus/messages", {"channel": "swarm", "queue": self.queue, "message": body,
+                                                    "type": "task", "max_attempts": self.max_attempts,
+                                                    "priority": self.urgent_priority})
+            if resp.status_code != 201:
+                raise RuntimeError(f"enqueue urgent {k}: HTTP {resp.status_code} {resp.text[:200]}")
+            item_id = resp.json()["message"]["id"]
+            with self._mutex:
+                self.good.add(item_id)
+                self.urgent_items.add(item_id)
+        self.urgent_posted_at = time.time()
+
     def _unroutable_ids(self) -> set:
         resp = self.lead.get(f"/bus/queues/unroutable?queue={self.queue}&limit=1000")
         if resp.status_code != 200:
@@ -285,14 +325,25 @@ class Swarm:
 
     # ----------------------------------------------------------------- agents
     def _claim(self, bus: Bus, me: str) -> Optional[Dict[str, Any]]:
-        resp = bus.post("/bus/queues/claim", {"queue": self.queue, "lease_seconds": self.lease_seconds})
+        body: Dict[str, Any] = {"queue": self.queue, "lease_seconds": self.lease_seconds}
+        if self.wait_seconds > 0:
+            body["wait_seconds"] = self.wait_seconds
+        with self._mutex:
+            self.claim_calls += 1
+            if not self.enqueue_started:
+                self.idle_claim_calls += 1
+        resp = bus.post("/bus/queues/claim", body)
         if resp.status_code == 204:
+            with self._mutex:
+                self.empty_claims += 1
             return None
         if resp.status_code != 200:
             raise RuntimeError(f"{me} claim: HTTP {resp.status_code} {resp.text[:200]}")
         item = resp.json()["message"]
         with self._mutex:
             self.deliveries[item["id"]].append(me)
+            # The bus's clock when it leased the item to us.
+            self.first_claimed.setdefault(item["id"], float(item["lease_until"]) - self.lease_seconds)
         return item
 
     def _finish(self, bus: Bus, item: Dict[str, Any], verb: str, **extra: Any) -> requests.Response:
@@ -357,7 +408,8 @@ class Swarm:
             while not self.stop.is_set():
                 item = self._claim(bus, me)
                 if item is None:
-                    time.sleep(0.02)
+                    if self.wait_seconds <= 0:
+                        time.sleep(0.02)  # polling: try again shortly
                     continue
                 if kind == "crasher":
                     with self._mutex:
@@ -366,7 +418,8 @@ class Swarm:
                 if kind == "zombie":
                     with self._mutex:
                         self.abandoned[item["id"]] = me
-                    while not self.stop.is_set() and len(self.deliveries[item["id"]]) < 2:
+                        mine = len(self.deliveries[item["id"]])  # not always the first delivery
+                    while not self.stop.is_set() and len(self.deliveries[item["id"]]) <= mine:
                         time.sleep(0.05)  # stalled until someone else has the item
                     late = self._finish(bus, item, "ack", result={"by": me, "late": True})
                     with self._mutex:
@@ -392,27 +445,40 @@ class Swarm:
     def run(self) -> Dict[str, Any]:
         started = time.time()
         self.register_agents()
+        threads = [threading.Thread(target=self.agent, args=(i,), daemon=True) for i in range(self.n_agents)]
+        if self.idle_seconds > 0:
+            # The agents are up before there is any work: an idle swarm.
+            for t in threads:
+                t.start()
+            time.sleep(self.idle_seconds)
+        with self._mutex:
+            self.enqueue_started = True
         self.enqueue()
         if self.unroutable_items:
             self.unroutable_listed = self._unroutable_ids()
         lead = Bus(self.url, self.token)
-        threads = [threading.Thread(target=self.agent, args=(i,), daemon=True) for i in range(self.n_agents)]
-        for t in threads:
-            t.start()
+        if self.idle_seconds <= 0:
+            for t in threads:
+                t.start()
         dead: set = set()
         finished = False
         others = self.good - self.unroutable_items
         while time.time() - started < self.timeout:
             with self._mutex:
                 acked = {i for i, who in self.acks.items() if who}
-            if self.unroutable_items and not self.rerouted and len(acked & others) * 2 >= len(others):
+            halfway = len(acked & others) * 2 >= len(others)
+            if self.unroutable_items and not self.rerouted and halfway:
                 # Halfway through: the unroutable items have waited long enough.
                 self.unroutable_listed &= self._unroutable_ids()  # still listed, still waiting
                 self.reroute()
+            if self.n_urgent and self.urgent_posted_at is None and halfway:
+                self.post_urgent()
+                continue  # the urgent items are now part of the work to finish
             if self.good <= acked:
                 dead = self._dead_ids(lead)
                 if self.poison <= dead:
                     finished = True
+                    self.work_seconds_taken = time.time() - started
                     break
             if self.errors:
                 break
@@ -427,6 +493,23 @@ class Swarm:
         dead = self._dead_ids(lead)
         health = lead.get("/health").json()
         return self.report(finished, dead, health, time.time() - started)
+
+    def _priority_order(self) -> Tuple[List[str], int, Optional[float]]:
+        """Low-priority items first handed out after the urgent items were
+        posted but before the last urgent item was (must be none), how many
+        low-priority items were still waiting when they were posted, and the
+        longest an urgent item waited for its first delivery."""
+        if not self.urgent_items or self.urgent_posted_at is None:
+            return [], 0, None
+        urgent_times = [self.first_claimed[i] for i in self.urgent_items if i in self.first_claimed]
+        if not urgent_times:
+            return [], 0, None
+        last_urgent = max(urgent_times)
+        low = {i: t for i, t in self.first_claimed.items() if i not in self.urgent_items}
+        waiting = [i for i, t in low.items() if t > self.urgent_posted_at]
+        jumped = sorted(i for i in waiting if low[i] < last_urgent)
+        # Can be a hair below zero: the last urgent item may be claimed before its post's reply arrives.
+        return jumped, len(waiting), round(max(last_urgent - self.urgent_posted_at, 0.0) * 1000, 1)
 
     def report(self, finished: bool, dead: set, health: Dict[str, Any], elapsed: float) -> Dict[str, Any]:
         failures: List[str] = []
@@ -477,6 +560,11 @@ class Swarm:
                 failures.append(f"item {item_id} ({self.routes[item_id]}) was posted with routable={routable}")
         if self.unroutable_items and self.rerouted != self.unroutable_items:
             failures.append(f"{len(self.rerouted)} of {len(self.unroutable_items)} unroutable items re-addressed")
+        jumped, low_waiting, urgent_wait_ms = self._priority_order()
+        for item_id in jumped:
+            failures.append(f"low-priority item {item_id} was handed out before urgent work posted ahead of it")
+        if self.n_urgent and len(self.urgent_items) != self.n_urgent:
+            failures.append(f"{len(self.urgent_items)} urgent items posted, expected {self.n_urgent}")
         failures.extend(self.errors)
         misrouted = sum(1 for item_id, allowed in self.allowed.items()
                         for who in self.deliveries.get(item_id, []) if who not in allowed)
@@ -508,7 +596,18 @@ class Swarm:
             "rerouted": len(self.rerouted),
             "direct_done_by": done_by(("recipient",)),
             "group_done_by": done_by(("group", "unroutable")),
+            "wait_seconds": self.wait_seconds,
+            "claim_calls": self.claim_calls,
+            "empty_claims": self.empty_claims,
+            "claim_calls_per_item": round(self.claim_calls / max(len(self.good) + len(self.poison), 1), 2),
+            "idle_seconds": self.idle_seconds,
+            "idle_claim_calls": self.idle_claim_calls,
+            "urgent_items": len(self.urgent_items),
+            "urgent_jumped_by_low": len(jumped),
+            "low_waiting_when_urgent_posted": low_waiting,
+            "urgent_max_wait_ms": urgent_wait_ms,
             "elapsed_seconds": round(elapsed, 2),
+            "all_work_done_after_seconds": round(self.work_seconds_taken, 2) if self.work_seconds_taken else None,
             "bus_version": health.get("version"),
         }
 
@@ -531,11 +630,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--grouped", type=int, default=16, help="items the lead addresses to a group")
     ap.add_argument("--group-size", type=int, default=3)
     ap.add_argument("--unroutable", type=int, default=1, help="items for a group nobody is in (re-addressed later)")
+    ap.add_argument("--wait", type=float, default=2.0, help="claim long-poll seconds (0 = poll every 20 ms)")
+    ap.add_argument("--idle", type=float, default=1.0, help="seconds the agents idle before any work is posted")
+    ap.add_argument("--urgent", type=int, default=6, help="priority-9 items the lead posts halfway through")
     args = ap.parse_args(argv)
     kwargs = dict(agents=args.agents, items=args.items, paths=args.paths, poison=args.poison,
                   crashers=args.crashers, zombies=args.zombies, lease_seconds=args.lease,
                   max_attempts=args.max_attempts, timeout=args.timeout, direct=args.direct,
-                  grouped=args.grouped, group_size=args.group_size, unroutable=args.unroutable)
+                  grouped=args.grouped, group_size=args.group_size, unroutable=args.unroutable,
+                  wait_seconds=args.wait, idle_seconds=args.idle, urgent=args.urgent)
     if args.url:
         report = Swarm(args.url, args.token, **kwargs).run()
     else:

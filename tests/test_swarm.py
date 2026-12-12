@@ -110,3 +110,57 @@ def test_the_harness_catches_overlap_and_an_accepted_late_ack():
     report = swarm.report(True, set(), {"queue_pending_count": 0, "queue_leased_count": 1}, 1.0)
     failures = " | ".join(report["failures"])
     assert "late ack" in failures and "overlapping" in failures and "still holds work" in failures
+
+
+@pytest.mark.parametrize("store", ["memory", "sqlite"])
+def test_idle_agents_long_poll_and_urgent_work_jumps_the_queue(store):
+    """The agents start before any work exists and long-poll (wait_seconds)
+    instead of polling: while idle each makes about one claim call. Halfway
+    through, the lead posts urgent items (priority 9): every one is handed
+    out before any low-priority item that was still waiting (in-flight work
+    aside), and every item is still done exactly once."""
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store=store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
+        report = harness.Swarm(bus.url, token, agents=8, items=60, paths=3, poison=2, crashers=1, zombies=1,
+                               direct=4, grouped=8, group_size=3, unroutable=1, work_seconds=0.02,
+                               lease_seconds=1.5, max_attempts=3, timeout=60, wait_seconds=2.0,
+                               idle_seconds=1.0, urgent=6).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["done_exactly_once"] == report["good_items"]
+    assert report["misrouted_deliveries"] == 0
+    assert report["urgent_items"] == 6 and report["urgent_jumped_by_low"] == 0
+    assert report["idle_claim_calls"] <= 8 * 2  # about one blocked call per agent while there is no work
+    assert report["claim_calls"] >= report["deliveries"]
+
+
+def test_long_poll_cuts_idle_claim_calls_against_polling():
+    """Same swarm, same idle second, polling (sleep 20 ms after an empty
+    claim) against long-polling: the numbers in the report are the evidence."""
+    token = uuid.uuid4().hex
+    reports = {}
+    for mode, wait in (("poll", 0.0), ("long_poll", 2.0)):
+        with harness.LocalBus(token, env={"BUS_MAX_MESSAGES": "50"}) as bus:
+            reports[mode] = harness.Swarm(bus.url, token, agents=8, items=40, paths=3, poison=2, crashers=1,
+                                          zombies=1, work_seconds=0.02, lease_seconds=1.5, max_attempts=3,
+                                          timeout=60, wait_seconds=wait, idle_seconds=1.0, urgent=4).run()
+    poll, longp = reports["poll"], reports["long_poll"]
+    assert poll["ok"], poll["failures"]
+    assert longp["ok"], longp["failures"]
+    assert poll["idle_claim_calls"] >= 10 * max(longp["idle_claim_calls"], 1)
+    assert longp["empty_claims"] < poll["empty_claims"]
+    assert longp["claim_calls_per_item"] < poll["claim_calls_per_item"]
+
+
+def test_the_harness_catches_low_priority_work_jumping_urgent_work():
+    swarm = harness.Swarm("http://unused", "t", agents=3, items=2, paths=1, poison=0, crashers=0, zombies=0)
+    swarm.good = {"low", "u1", "u2", "early"}
+    swarm.urgent_items = {"u1", "u2"}
+    swarm.urgent_posted_at = 10.0
+    swarm.first_claimed = {"early": 9.0, "u1": 10.1, "low": 10.15, "u2": 10.2}
+    for i in swarm.good:
+        swarm.effects[i] = ["x"]
+        swarm.acks[i] = ["x"]
+    report = swarm.report(True, set(), {"queue_pending_count": 0, "queue_leased_count": 0}, 1.0)
+    assert report["urgent_jumped_by_low"] == 1
+    assert any("low-priority item low was handed out before urgent work" in f for f in report["failures"])

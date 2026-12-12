@@ -774,3 +774,29 @@ def test_directed_work_through_the_tools(secured_bus):
     assert rev.claim_work("work")["claimed"] is False  # bob's item is not the reviewer's
     assert bob.claim_work("work")["message_id"] == for_bob["message_id"]
     assert lead.assign_work("work", "nobody", recipient="ghost")["routable"] is False
+
+
+def test_claim_work_long_polls_with_wait_seconds():
+    s = FakeSession()
+    s.reply("POST", "/bus/queues/claim", 204)
+    s.reply("POST", "/bus/queues/claim", 204)
+    tools = _tools(s)
+    out = tools.claim_work("work", wait_seconds=99)
+    assert out == {"claimed": False, "queue": "work", "waited_seconds": 30.0}
+    assert s.calls[0]["json"]["wait_seconds"] == 30.0  # clamped to the bus maximum
+    assert s.calls[0]["timeout"] >= 30  # the HTTP timeout covers the wait
+    tools.claim_work("work")
+    assert "wait_seconds" not in s.calls[1]["json"]  # no wait: the old request, unchanged
+    assert "wait_seconds" in m.TOOL_DESCRIPTIONS["claim_work"]
+
+
+def test_assign_work_sets_priority():
+    s = FakeSession()
+    s.reply("POST", "/bus/messages", 201, {"success": True, "message": {"id": "w1"}, "routable": True})
+    s.reply("POST", "/bus/messages", 201, {"success": True, "message": {"id": "w2"}, "routable": True})
+    tools = _tools(s)
+    tools.assign_work("work", "hotfix the login page", priority=9)
+    assert s.calls[0]["json"]["priority"] == 9
+    tools.assign_work("work", "tidy docs")
+    assert "priority" not in s.calls[1]["json"]
+    assert "priority" in m.TOOL_DESCRIPTIONS["assign_work"]

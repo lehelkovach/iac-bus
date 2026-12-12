@@ -47,8 +47,8 @@ steps; the prompts you give it need not mention the bus at all.
 | `acquire_lock` / `release_lock` / `renew_lock` | lock a file or folder **before** editing it, release it after |
 | `check_lock` | fencing check right before a commit; fails if the lock expired or was taken over |
 | `list_locks` | who is editing what |
-| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease (only unaddressed ones, yours, or your groups') |
-| `assign_work` | hand a task to the queue: for anyone, one agent (`recipient`) or a group (`group`) |
+| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease (only unaddressed ones, yours, or your groups'; urgent first; `wait_seconds` long-polls) |
+| `assign_work` | hand a task to the queue: for anyone, one agent (`recipient`) or a group (`group`), with an optional `priority` |
 | `post_message` / `read_messages` | talk to other agents and humans |
 | `request_decision` / `check_decision` | ask a supervisor or human before a risky step |
 | `report_status` | publish state and a one-line summary |
@@ -133,7 +133,8 @@ Walkthrough with real output: [`docs/A2A_DEMO.md`](docs/A2A_DEMO.md) (or run
 ## Features
 - Simple REST endpoints for posting and polling messages
 - In-memory retention with size + time limits
-- Queue-style work leasing (claim/ack/nack) with retries and dead letters
+- Queue-style work leasing (claim/ack/nack) with retries, dead letters and priorities
+- Long-poll claims: idle workers block until work they may take arrives
 - Directed routing: items and messages for one agent or a group
 - Repo path locks with fencing tokens (acquire/renew/release/validate)
 - Optional bearer-token auth
@@ -179,6 +180,17 @@ curl -X POST http://<BUS_IP>:8091/bus/queues/claim \
   -H "Authorization: Bearer $BUS_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"queue":"work","worker":"agent-a","lease_seconds":60}'
+```
+A claim takes the highest-`priority` item first (an integer from -100 to 100
+set on the post, default 0), oldest first among equals. Add `"wait_seconds":
+25` (capped by `BUS_WAIT_SECONDS_MAX`) to long-poll: an idle worker blocks
+until an item it may take arrives instead of polling, and one new item wakes
+exactly one waiting worker.
+```bash
+# urgent work goes ahead of everything already queued at priority 0
+curl -X POST http://<BUS_IP>:8091/bus/messages -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channel":"work","queue":"work","priority":9,"message":{"task":"hotfix"}}'
 ```
 
 ### Ack queue message
@@ -275,6 +287,7 @@ curl http://<BUS_IP>:8091/metrics
 
 Counters (`messages_posted`, `messages_polled`, `queue_claims`/`acks`/`nacks`,
 `queue_lease_expiries`, `queue_dead_lettered`, `queue_redriven`, `queue_full_refusals`,
+`queue_claim_requests`/`waits`/`wait_timeouts`/`handoffs`,
 `orchestration_jobs`/`dispatches`), gauges (`messages_in_memory`,
 `jobs_in_memory`, `leased_messages`), and rolling avg timers
 (`post_latency_ms_avg`, `poll_latency_ms_avg`, `claim_latency_ms_avg`).
@@ -325,7 +338,8 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `BUS_MAX_MESSAGES` | `500` | Max retained messages |
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
 | `BUS_QUEUE_LEASE_SECONDS` | `60` | Default queue lease seconds |
-| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` long-poll and lock waits |
+| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` on message reads, claims and lock waits |
+| `BUS_CLAIM_WAIT_TICK_SECONDS` | `1` | A long-polling claim re-checks its queue at least this often (safety net) |
 | `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
 | `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
 | `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |

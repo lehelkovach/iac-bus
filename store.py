@@ -28,6 +28,14 @@ Queue items are never evicted by the message cap or the retention window;
 only an explicit ``ttl_seconds`` on a pending item, or the dead-letter
 retention, removes them.
 
+Priority: a queue item's ``priority`` is an integer in
+[``PRIORITY_MIN``, ``PRIORITY_MAX``] (default 0). A claim takes the
+highest-priority ready item routed to the caller, oldest first among equals
+(insertion order in memory, ``seq`` in SQLite). Priority never changes after
+the post, so it survives nacks, lease expiry, dead-lettering and redrive.
+``next_due`` tells a long-poll waiter when a leased or backing-off item next
+becomes claimable on its own.
+
 Directed routing: a message or queue item may carry ``recipient`` (an agent's
 handle, or one run's actor ``handle#abc123``) and/or ``group``. Reads and
 claims take an ``Audience`` (who is asking, derived by the bus from a run
@@ -73,6 +81,10 @@ BACKEND_SQLITE = "sqlite"
 BACKENDS = (BACKEND_MEMORY, BACKEND_SQLITE)
 
 DEFAULT_DB_PATH = "iac-bus.db"
+
+# Queue item priority: higher is claimed first.
+PRIORITY_MIN = -100
+PRIORITY_MAX = 100
 
 
 @dataclass(frozen=True)
@@ -194,6 +206,14 @@ def _queue_item_is_expired(message: Dict[str, Any], now: float, dead_retention: 
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def priority_of(message: Dict[str, Any]) -> int:
+    """An item's priority as stored (anything that is not an integer counts as 0)."""
+    value = message.get("priority")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(PRIORITY_MIN, min(value, PRIORITY_MAX))
 
 
 class _QueuePolicy:
@@ -323,10 +343,13 @@ class MemoryStore(_QueuePolicy):
     def claim_queue(
         self, queue: str, worker: str, lease_seconds: float, now: float, audience: Optional[Audience] = None
     ) -> Optional[Dict[str, Any]]:
-        """Lease the oldest ready item in ``queue`` that is routed to ``audience``."""
+        """Lease the highest-priority ready item in ``queue`` that is routed to
+        ``audience`` (the oldest among equals)."""
         events: List[Tuple[str, Dict[str, Any]]] = []
         claimed = None
         with self._lock:
+            best = None
+            best_priority = 0
             for message in self.messages:
                 if message.get("queue") != queue:
                     continue
@@ -340,11 +363,25 @@ class MemoryStore(_QueuePolicy):
                     continue
                 if not routed_to(message, audience):
                     continue
-                _lease_to(message, worker, lease_seconds, now)
-                claimed = dict(message)
-                break
+                priority = priority_of(message)
+                if best is None or priority > best_priority:
+                    best, best_priority = message, priority
+            if best is not None:
+                _lease_to(best, worker, lease_seconds, now)
+                claimed = dict(best)
         self._emit(events)
         return claimed
+
+    def next_due(self, queue: str, now: float) -> Optional[float]:
+        """When the next item in ``queue`` becomes claimable by itself (a lease
+        running out, a retry backoff ending), or None. Routing is ignored."""
+        with self._lock:
+            times = [float(m.get("lease_until") or 0) if m.get("status") == STATUS_LEASED
+                     else float(m.get("not_before") or 0)
+                     for m in self.messages
+                     if m.get("queue") == queue and m.get("status") in LIVE_QUEUE_STATUSES]
+        future = [t for t in times if t > now]
+        return min(future) if future else None
 
     def _find_lease(self, queue: str, message_id: str, worker: str, lease_id: str):
         for idx, message in enumerate(self.messages):
@@ -535,6 +572,7 @@ CREATE TABLE IF NOT EXISTS messages (
     recipient TEXT NOT NULL DEFAULT '',
     route_group TEXT NOT NULL DEFAULT '',
     sender TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
     body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
@@ -628,10 +666,21 @@ _MIGRATIONS = (
     ("recipient", "ALTER TABLE messages ADD COLUMN recipient TEXT NOT NULL DEFAULT ''"),
     ("route_group", "ALTER TABLE messages ADD COLUMN route_group TEXT NOT NULL DEFAULT ''"),
     ("sender", "ALTER TABLE messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''"),
+    ("priority", "ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
 )
-# Routing columns copied out of the JSON body when an older database gets them
-# (before 0.3.0 recipient and group were stored in the body but never used).
-_ROUTE_COLUMNS = {"recipient": "recipient", "route_group": "group", "sender": "sender"}
+# Columns copied out of the JSON body when an older database gets them
+# (before 0.3.0 recipient, group and priority were stored in the body but
+# never used): column -> (body key, conversion).
+_BACKFILL_COLUMNS = {
+    "recipient": ("recipient", _text),
+    "route_group": ("group", _text),
+    "sender": ("sender", _text),
+    "priority": ("priority", lambda value: priority_of({"priority": value})),
+}
+# The claim order (highest priority, then oldest). Created after the
+# migrations, since an older file gets the priority column only then.
+_CLAIM_INDEX_SQL = ("CREATE INDEX IF NOT EXISTS idx_messages_claim "
+                    "ON messages(queue, status, priority DESC, seq)")
 
 
 class SqliteStore(_QueuePolicy):
@@ -665,9 +714,10 @@ class SqliteStore(_QueuePolicy):
                 if column not in columns:
                     self._conn.execute(ddl)
                     added.append(column)
-            backfill = [c for c in added if c in _ROUTE_COLUMNS]
+            backfill = [c for c in added if c in _BACKFILL_COLUMNS]
             if backfill:
                 self._backfill_columns(backfill)
+            self._conn.execute(_CLAIM_INDEX_SQL)
             self._conn.commit()
         self.journal = SqliteJournal(self._conn, self._lock)
         self.journal.prune(time.time())
@@ -686,7 +736,7 @@ class SqliteStore(_QueuePolicy):
                 body = json.loads(row["body"])
             except ValueError:
                 continue
-            values = [_text(body.get(_ROUTE_COLUMNS[c])) for c in columns]
+            values = [_BACKFILL_COLUMNS[c][1](body.get(_BACKFILL_COLUMNS[c][0])) for c in columns]
             if any(values):
                 sets = ", ".join(f"{c}=?" for c in columns)
                 self._conn.execute(f"UPDATE messages SET {sets} WHERE seq=?", values + [row["seq"]])
@@ -708,7 +758,7 @@ class SqliteStore(_QueuePolicy):
         self._conn.execute(
             """
             UPDATE messages SET status=?, leased_by=?, lease_until=?, lease_id=?, not_before=?, dead_at=?,
-                recipient=?, route_group=?, body=?
+                recipient=?, route_group=?, priority=?, body=?
             WHERE id=?
             """,
             (
@@ -720,6 +770,7 @@ class SqliteStore(_QueuePolicy):
                 float(message.get("dead_at") or 0),
                 _text(message.get("recipient")),
                 _text(message.get("group")),
+                priority_of(message),
                 json.dumps(message, separators=(",", ":")),
                 message["id"],
             ),
@@ -744,8 +795,8 @@ class SqliteStore(_QueuePolicy):
                 """
                 INSERT INTO messages (
                     id, ts, channel, queue, ttl_seconds, status,
-                    leased_by, lease_until, lease_id, not_before, recipient, route_group, sender, body
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    leased_by, lease_until, lease_id, not_before, recipient, route_group, sender, priority, body
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message["id"],
@@ -761,6 +812,7 @@ class SqliteStore(_QueuePolicy):
                     _text(message.get("recipient")),
                     _text(message.get("group")),
                     _text(message.get("sender")),
+                    priority_of(message),
                     json.dumps(message, separators=(",", ":")),
                 ),
             )
@@ -842,7 +894,7 @@ class SqliteStore(_QueuePolicy):
             self._expire_leases(now, events, queue)
             row = self._conn.execute(
                 "SELECT * FROM messages WHERE queue=? AND status=? AND not_before <= ? AND "
-                f"{route_clause} ORDER BY seq ASC LIMIT 1",
+                f"{route_clause} ORDER BY priority DESC, seq ASC LIMIT 1",
                 [queue, STATUS_PENDING, now] + route_params,
             ).fetchone()
             if row:
@@ -852,6 +904,19 @@ class SqliteStore(_QueuePolicy):
             self._conn.commit()
         self._emit(events)
         return claimed
+
+    def next_due(self, queue: str, now: float) -> Optional[float]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT MIN(t) FROM (
+                    SELECT MIN(lease_until) AS t FROM messages WHERE queue=? AND status=? AND lease_until > ?
+                    UNION ALL
+                    SELECT MIN(not_before) AS t FROM messages WHERE queue=? AND status=? AND not_before > ?)
+                """,
+                (queue, STATUS_LEASED, now, queue, STATUS_PENDING, now),
+            ).fetchone()
+        return float(row[0]) if row and row[0] is not None else None
 
     def _find_lease(self, queue: str, message_id: str, worker: str, lease_id: str):
         row = self._fetch(message_id)

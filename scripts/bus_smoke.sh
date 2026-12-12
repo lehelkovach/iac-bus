@@ -336,6 +336,55 @@ else
   bad "directed routing (routable=${route_flag} outsider=${outsider_code} member_got=${member_got:-none} want=${route_id:-none})"
 fi
 
+# 13) claim long-poll: a waiting claim is handed an item posted while it waits
+LP_QUEUE="smoke-longpoll-$$"
+lp_result="$(
+  LP_QUEUE="${LP_QUEUE}" LP_CHANNEL="${CHANNEL}" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, threading, time, urllib.request
+base, token, queue = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["LP_QUEUE"]
+def post(path, body):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+out = {}
+def waiter():
+    started = time.time()
+    status, body = post("/bus/queues/claim", {"queue": queue, "worker": "smoke-waiter", "lease_seconds": 30,
+                                              "wait_seconds": 10})
+    out.update(status=status, elapsed=round(time.time() - started, 3),
+               got=(body or {}).get("message", {}).get("message"))
+t = threading.Thread(target=waiter)
+t.start()
+time.sleep(0.5)
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "late plain"})
+t.join(15)
+# priority: an urgent item posted after a plain one is claimed first
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "plain"})
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "urgent", "priority": 9})
+order = []
+for _ in range(2):
+    status, body = post("/bus/queues/claim", {"queue": queue, "worker": "smoke-prio", "lease_seconds": 30})
+    msg = body["message"]
+    order.append(msg["message"])
+    post("/bus/queues/ack", {"queue": queue, "message_id": msg["id"], "worker": "smoke-prio", "lease_id": msg["lease_id"]})
+out["order"] = order
+print(json.dumps(out))
+PY
+)"
+lp_ok="$(printf '%s' "${lp_result}" | json_get 'd.get("status")==200 and d.get("got")=="late plain" and 0.3<=d.get("elapsed",0)<5')"
+if [[ "${lp_ok}" == "True" ]]; then
+  ok "POST /bus/queues/claim wait_seconds=10 handed an item posted while waiting"
+else
+  bad "claim long-poll (${lp_result})"
+fi
+prio_order="$(printf '%s' "${lp_result}" | json_get '",".join(d.get("order",[]))')"
+if [[ "${prio_order}" == "urgent,plain" ]]; then
+  ok "priority 9 item claimed before an older priority 0 item"
+else
+  bad "priority order expected urgent,plain got ${prio_order}"
+fi
+
 echo
 echo "Smoke summary: ${pass} passed, ${fail} failed"
 if [[ "${fail}" -ne 0 ]]; then
