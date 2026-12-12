@@ -203,6 +203,14 @@ def test_bridge_requeues_when_the_path_is_locked(stack):
     assert stack["stub"].received == []
     health = stack["session"].get(stack["bus_url"] + "/health").json()
     assert health["queue_pending_count"] == 1
+    # a busy path is not a failed attempt: the item never burns toward its dead-letter limit
+    again = stack["session"].post(stack["bus_url"] + "/bus/queues/claim", headers=SHARED,
+                                  json={"queue": reg["outbound_queue"], "worker": "y"})
+    if again.status_code == 204:  # handed back with a short delay
+        time.sleep(0.2)
+        again = stack["session"].post(stack["bus_url"] + "/bus/queues/claim", headers=SHARED,
+                                      json={"queue": reg["outbound_queue"], "worker": "y"})
+    assert again.json()["message"]["attempts"] == 1
 
 
 def test_inbound_task_can_be_routed_to_an_external_agent(stack):

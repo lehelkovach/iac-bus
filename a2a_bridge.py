@@ -170,7 +170,10 @@ class Bridge:
         if refused:
             stop.set()
             self._release(held)
-            self._finish(agent, item, "nack", requeue=True, reason=f"path busy: {refused}")
+            # Not a failed attempt: the work was never tried. Hand it back
+            # without spending one, and not straight back to the next claim.
+            self._finish(agent, item, "nack", requeue=True, reason=f"path busy: {refused}",
+                         count_attempt=False, delay_seconds=self.poll)
             return "requeued"
         try:
             token = self.env.get(agent["credential_env"] or "", "") if agent.get("credential_env") else ""
@@ -292,13 +295,13 @@ class Bridge:
         held.clear()
 
     def _finish(self, agent: Dict[str, Any], item: Dict[str, Any], verb: str, requeue: bool = False,
-                reason: str = "", result: Any = None) -> None:
+                reason: str = "", result: Any = None, **nack_options: Any) -> None:
         body: Dict[str, Any] = {"queue": agent["outbound_queue"], "message_id": item["id"], "worker": self.actor,
                                 "lease_id": item["lease_id"]}
         if verb == "ack":
             body["result"] = result
         else:
-            body.update(requeue=requeue, reason=reason)
+            body.update(requeue=requeue, reason=reason, **nack_options)
         self.bus.post(f"/bus/queues/{verb}", body)
         if verb == "ack" or not requeue:
             self.bus.post("/bus/messages", {

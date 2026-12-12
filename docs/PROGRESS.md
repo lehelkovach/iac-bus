@@ -1,6 +1,6 @@
 # IAC-Bus progress tracker
 
-_Last updated: 2026-11-05. Dated facts are readings, not standing promises._
+_Last updated: 2026-12-12. Dated facts are readings, not standing promises._
 
 ## Ladder status
 
@@ -14,7 +14,7 @@ The plan of record for identity and coordination is
 | **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
-| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; orchestration jobs still in memory; no Postgres, DLQ or event ledger |
+| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); orchestration jobs still in memory; no Postgres or event ledger |
 
 KeyChain is **out of ladder scope** (not a bus dependency).
 

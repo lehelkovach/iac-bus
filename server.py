@@ -91,6 +91,8 @@ from orchestration import (
 from store import (
     BACKENDS,
     DEFAULT_DB_PATH,
+    DEFAULT_DEAD_LETTER_RETENTION_SECONDS,
+    STATUS_DEAD,
     STATUS_LEASED,
     STATUS_PENDING,
     STATUS_PUBLISHED,
@@ -113,6 +115,19 @@ BUS_MAX_MESSAGES = int(os.environ.get("BUS_MAX_MESSAGES", "500"))
 BUS_RETENTION_SECONDS = int(os.environ.get("BUS_RETENTION_SECONDS", "3600"))
 BUS_QUEUE_LEASE_SECONDS = int(os.environ.get("BUS_QUEUE_LEASE_SECONDS", "60"))
 BUS_WAIT_SECONDS_MAX = int(os.environ.get("BUS_WAIT_SECONDS_MAX", "30"))
+# Queue reliability: every delivery is an attempt; a nack or an expired lease
+# fails it. At BUS_QUEUE_MAX_ATTEMPTS (0 = no limit) the item is dead-lettered.
+# A nack retries after BUS_QUEUE_RETRY_BASE_SECONDS * 2^(attempts-1), capped
+# at BUS_QUEUE_RETRY_MAX_SECONDS (base 0 = retry at once, the old behaviour).
+BUS_QUEUE_MAX_ATTEMPTS = int(os.environ.get("BUS_QUEUE_MAX_ATTEMPTS", "10"))
+BUS_QUEUE_RETRY_BASE_SECONDS = float(os.environ.get("BUS_QUEUE_RETRY_BASE_SECONDS", "0"))
+BUS_QUEUE_RETRY_MAX_SECONDS = float(os.environ.get("BUS_QUEUE_RETRY_MAX_SECONDS", "300"))
+# Queued work is never evicted by BUS_MAX_MESSAGES; past this many pending +
+# leased items in one queue, new work is refused with 429 instead.
+BUS_QUEUE_MAX_ITEMS = int(os.environ.get("BUS_QUEUE_MAX_ITEMS", "10000"))
+BUS_DEAD_LETTER_RETENTION_SECONDS = float(
+    os.environ.get("BUS_DEAD_LETTER_RETENTION_SECONDS", str(DEFAULT_DEAD_LETTER_RETENTION_SECONDS)))
+QUEUE_EVENTS_CHANNEL = "queues"
 BUS_LOCK_TTL_DEFAULT_SECONDS = float(os.environ.get("BUS_LOCK_TTL_DEFAULT_SECONDS", "300"))
 BUS_LOCK_TTL_MAX_SECONDS = float(os.environ.get("BUS_LOCK_TTL_MAX_SECONDS", "3600"))
 BUS_RUN_TTL_DEFAULT_SECONDS = float(os.environ.get("BUS_RUN_TTL_DEFAULT_SECONDS", "3600"))
@@ -144,6 +159,9 @@ if IAC_BUS_STORE not in BACKENDS:
 _bus_messages = []
 _agents = {}
 _store = create_store(IAC_BUS_STORE, IAC_BUS_DB, messages=_bus_messages, agents=_agents)
+_store.retry_base_seconds = BUS_QUEUE_RETRY_BASE_SECONDS
+_store.retry_max_seconds = BUS_QUEUE_RETRY_MAX_SECONDS
+_store.dead_retention_seconds = BUS_DEAD_LETTER_RETENTION_SECONDS
 _bus_new_message = threading.Event()
 
 # Orchestration state (in-memory in both backends)
@@ -162,6 +180,10 @@ _metrics = {
     "queue_acks": 0,
     "queue_nacks": 0,
     "queue_renews": 0,
+    "queue_lease_expiries": 0,
+    "queue_dead_lettered": 0,
+    "queue_redriven": 0,
+    "queue_full_refusals": 0,
     "orchestration_jobs": 0,
     "orchestration_dispatches": 0,
     "locks_acquired": 0,
@@ -416,6 +438,11 @@ def _normalize_message_payload(data):
             errors.append("ttl_seconds must be number")
         elif ttl_seconds <= 0:
             errors.append("ttl_seconds must be > 0")
+    max_attempts = data.get("max_attempts")
+    if max_attempts is not None and (
+        not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1
+    ):
+        errors.append("max_attempts must be an integer >= 1")
 
     payload = {
         "protocol": protocol,
@@ -431,6 +458,7 @@ def _normalize_message_payload(data):
         "priority": priority,
         "headers": headers,
         "ttl_seconds": ttl_seconds,
+        "max_attempts": max_attempts,
     }
     return payload, errors
 
@@ -557,6 +585,10 @@ def _bus_add_message(payload):
     for key in ("conversation_id", "reply_to", "recipient", "group", "headers", "ttl_seconds"):
         if payload.get(key) is not None:
             msg[key] = payload[key]
+    if queue:
+        msg["attempts"] = 0
+        msg["max_attempts"] = payload.get("max_attempts") or max(BUS_QUEUE_MAX_ATTEMPTS, 0)
+        msg["not_before"] = 0
     _store.add_message(msg)
     _bus_new_message.set()
     logger.debug(
@@ -590,6 +622,34 @@ def _publish_lock_event(kind, lock):
 _store.locks.on_event = _publish_lock_event
 
 
+def _on_queue_event(kind, message):
+    """Store hook: count lease expiries; announce dead letters on ``queues``
+    and fail the A2A task a dead item carried."""
+    if kind == "lease_expired":
+        _metric_inc("queue_lease_expiries")
+        return
+    if kind != "dead_lettered":
+        return
+    _metric_inc("queue_dead_lettered")
+    logger.info("queue_dead_lettered queue=%s message_id=%s attempts=%s reason=%s",
+                message.get("queue"), message.get("id"), message.get("attempts"), message.get("dead_reason"))
+    _bus_add_message({
+        "protocol": "iac-bus/1.1",
+        "channel": QUEUE_EVENTS_CHANNEL,
+        "sender": "iac-bus",
+        "message": {key: message.get(key) for key in (
+            "id", "queue", "channel", "sender", "attempts", "max_attempts", "dead_reason", "last_error")},
+        "type": "queue.dead_lettered",
+        "queue": "",
+        "priority": 0,
+    })
+    _a2a_on_queue_done(message, acked=False, requeue=False, result=None,
+                       reason=message.get("last_error") or message.get("dead_reason") or "")
+
+
+_store.on_queue_event = _on_queue_event
+
+
 def _filter_messages(channel, since_id, limit, include_queue):
     # Expire stale locks first so readers of the `locks` channel see
     # lock.expired events without anyone touching the lock endpoints.
@@ -616,13 +676,19 @@ def _claim_queue_message(queue, worker, lease_seconds):
     return message
 
 
-def _ack_queue_message(queue, message_id, worker, lease_id, requeue):
-    _bus_prune()
-    message, error = _store.ack_queue(queue, message_id, worker, lease_id, requeue)
+def _ack_queue_message(queue, message_id, worker, lease_id, requeue, delay=None, reason="", count_attempt=True,
+                       nack=False):
+    now = time.time()
+    _bus_prune(now)
+    if nack:
+        message, error = _store.nack_queue(queue, message_id, worker, lease_id, now, requeue=requeue, delay=delay,
+                                           reason=reason, count_attempt=count_attempt)
+    else:
+        message, error = _store.ack_queue(queue, message_id, worker, lease_id)
     if error is None:
         logger.debug(
             "queue_message_%s queue=%s message_id=%s worker=%s lease_id=%s",
-            "nacked" if requeue else "acked",
+            "nacked" if nack else "acked",
             queue,
             message_id,
             worker,
@@ -645,6 +711,10 @@ def bus_post_message():
         return _forbidden("channel", payload["channel"])
     if payload["queue"] and not _grant_allows("queues", payload["queue"]):
         return _forbidden("queue", payload["queue"])
+    if payload["queue"] and BUS_QUEUE_MAX_ITEMS > 0 and _store.live_count(payload["queue"]) >= BUS_QUEUE_MAX_ITEMS:
+        _metric_inc("queue_full_refusals")
+        return jsonify({"error": f"queue full: {payload['queue']} holds {BUS_QUEUE_MAX_ITEMS} pending or leased "
+                                 "items; retry after workers drain it"}), 429
     if _run_grants() is not None and str(payload.get("type") or "").startswith("orchestration."):
         return _forbidden("message type", payload["type"])
     orch_action, orch_error = _prepare_orchestration_action(payload)
@@ -820,6 +890,12 @@ def bus_nack_queue_message():
     reason = data.get("reason") or ""
     if not isinstance(reason, str):
         return jsonify({"error": "reason must be string"}), 400
+    delay = data.get("delay_seconds")
+    if delay is not None and (not _is_number(delay) or delay < 0):
+        return jsonify({"error": "delay_seconds must be a number >= 0"}), 400
+    count_attempt = data.get("count_attempt", True)
+    if not isinstance(count_attempt, bool):
+        return jsonify({"error": "count_attempt must be boolean"}), 400
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
     msg, error = _ack_queue_message(
@@ -828,14 +904,56 @@ def bus_nack_queue_message():
         worker.strip(),
         lease_id.strip(),
         requeue=requeue,
+        delay=float(delay) if delay is not None else None,
+        reason=reason[:LOCK_REASON_MAX_CHARS],
+        count_attempt=count_attempt,
+        nack=True,
     )
     if error == "not found":
         return jsonify({"error": "message not found"}), 404
     if error:
         return jsonify({"error": error}), 409
     _metric_inc("queue_nacks")
-    _a2a_on_queue_done(msg, acked=False, requeue=requeue, result=None, reason=reason)
+    _a2a_on_queue_done(msg, acked=False, requeue=msg.get("status") != STATUS_DEAD, result=None, reason=reason)
     return jsonify({"success": True, "message": msg})
+
+
+@app.route("/bus/queues/dead", methods=["GET"])
+def bus_list_dead_letters():
+    """Items that used up their attempts or were rejected; kept for a human or a redrive."""
+    queue = (request.args.get("queue") or "").strip()
+    if not queue:
+        return jsonify({"error": "queue required"}), 400
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        return jsonify({"error": "limit must be integer"}), 400
+    limit = max(1, min(limit, 1000))
+    _bus_prune()
+    return jsonify({"queue": queue, "messages": _store.list_dead(queue, limit), "count": _store.dead_count(queue)})
+
+
+@app.route("/bus/queues/redrive", methods=["POST"])
+def bus_redrive_dead_letters():
+    """Return dead letters to their queue with a fresh set of attempts (all of them, or ``message_ids``)."""
+    data = request.get_json(silent=True) or {}
+    queue = data.get("queue", "")
+    if not isinstance(queue, str) or not queue.strip():
+        return jsonify({"error": "queue required"}), 400
+    queue = queue.strip()
+    ids = data.get("message_ids")
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        return jsonify({"error": "message_ids must be a list of strings"}), 400
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    moved = _store.redrive(queue, ids)
+    if moved:
+        _metric_inc("queue_redriven", len(moved))
+        _bus_new_message.set()
+    logger.info("queue_redriven queue=%s count=%s by=%s", queue, len(moved), _actor_from_request(None) or "-")
+    return jsonify({"success": True, "queue": queue, "messages": moved})
 
 
 @app.route("/bus/queues/renew", methods=["POST"])
@@ -1709,6 +1827,7 @@ def health():
         "messages_retained": messages_retained,
         "queue_pending_count": pending,
         "queue_leased_count": leased,
+        "queue_dead_count": _store.dead_count(),
         "jobs_active": jobs_active,
         "locks_held": _store.locks.count(),
         "locks_durable": _store.locks.durable,
@@ -1737,6 +1856,10 @@ def metrics():
             "queue_acks": _metrics["queue_acks"],
             "queue_nacks": _metrics["queue_nacks"],
             "queue_renews": _metrics["queue_renews"],
+            "queue_lease_expiries": _metrics["queue_lease_expiries"],
+            "queue_dead_lettered": _metrics["queue_dead_lettered"],
+            "queue_redriven": _metrics["queue_redriven"],
+            "queue_full_refusals": _metrics["queue_full_refusals"],
             "orchestration_jobs": _metrics["orchestration_jobs"],
             "orchestration_dispatches": _metrics["orchestration_dispatches"],
             "locks_acquired": _metrics["locks_acquired"],

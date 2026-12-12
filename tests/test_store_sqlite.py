@@ -227,7 +227,9 @@ def test_sqlite_lease_expires_and_ttl_prunes(sqlite_server, monkeypatch):
     for i in range(4):
         client.post("/bus/messages", json={"channel": "cap", "message": str(i)})
     assert [m["message"] for m in client.get("/bus/messages?channel=cap").get_json()["messages"]] == ["2", "3"]
-    assert server._store.message_count() == 2
+    # the cap trims published messages only: agent-b's leased work item stays
+    assert server._store.message_count() == 3
+    assert server._store.get_message(second.get_json()["message"]["id"])["status"] == "leased"
 
 
 def test_sqlite_long_poll_returns_early(sqlite_server):

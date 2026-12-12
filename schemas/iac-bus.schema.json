@@ -72,6 +72,11 @@
         "ttl_seconds": {
           "type": "number",
           "minimum": 1
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Queue items: deliveries before the item is dead-lettered (default BUS_QUEUE_MAX_ATTEMPTS)."
         }
       },
       "allOf": [
@@ -81,7 +86,10 @@
               "type": {
                 "const": "orchestration.job"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -97,7 +105,10 @@
               "type": {
                 "const": "orchestration.step.assign"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -113,7 +124,10 @@
               "type": {
                 "const": "orchestration.step.status"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -204,7 +218,8 @@
           "enum": [
             "published",
             "pending",
-            "leased"
+            "leased",
+            "dead"
           ]
         },
         "leased_by": {
@@ -215,6 +230,38 @@
         },
         "lease_id": {
           "type": "string"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Queue items: deliveries so far."
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Queue items: 0 means no limit."
+        },
+        "not_before": {
+          "type": "number",
+          "description": "Queue items: not claimable before this time (retry backoff); 0 when due."
+        },
+        "dead_at": {
+          "type": "number"
+        },
+        "dead_reason": {
+          "type": "string",
+          "enum": [
+            "max attempts reached",
+            "rejected"
+          ]
+        },
+        "last_error": {
+          "type": "string",
+          "description": "The last nack reason, or 'lease expired'."
+        },
+        "redriven": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "allOf": [
@@ -224,7 +271,10 @@
               "type": {
                 "const": "orchestration.job"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -240,7 +290,10 @@
               "type": {
                 "const": "orchestration.step.assign"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -256,7 +309,10 @@
               "type": {
                 "const": "orchestration.step.status"
               }
-            }
+            },
+            "required": [
+              "type"
+            ]
           },
           "then": {
             "properties": {
@@ -403,6 +459,16 @@
         "reason": {
           "type": "string",
           "description": "Why the work was handed back; for A2A tasks dropped with requeue=false it becomes the failure message."
+        },
+        "delay_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Retry no sooner than this; default is the bus backoff."
+        },
+        "count_attempt": {
+          "type": "boolean",
+          "default": true,
+          "description": "false: the work was never tried (e.g. its path was locked); no attempt is spent."
         }
       },
       "additionalProperties": false
@@ -1167,6 +1233,25 @@
         "lease_seconds": {
           "type": "number",
           "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "QueueRedriveRequest": {
+      "type": "object",
+      "description": "POST /bus/queues/redrive: return dead letters (all, or message_ids) to the queue with attempts reset.",
+      "required": [
+        "queue"
+      ],
+      "properties": {
+        "queue": {
+          "type": "string"
+        },
+        "message_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false

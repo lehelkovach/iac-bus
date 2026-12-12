@@ -189,6 +189,37 @@ curl -X POST http://<BUS_IP>:8091/bus/queues/nack \
   -d '{"queue":"work","worker":"agent-a","message_id":"<ID>","lease_id":"<LEASE_ID>","requeue":true}'
 ```
 
+### Retries and dead letters
+Each claim is an attempt. A nack or an expired lease retries the item (after a
+backoff when `BUS_QUEUE_RETRY_BASE_SECONDS` or the nack's `delay_seconds` is
+set) until it reaches `max_attempts` (per item, default
+`BUS_QUEUE_MAX_ATTEMPTS`=10); then it becomes a dead letter, announced on
+channel `queues`, kept, and redrivable. Nack with `"count_attempt": false` for
+work you never started (its files were locked). Queued work is never evicted
+by the message cap; a full queue answers `429`.
+```bash
+curl "http://<BUS_IP>:8091/bus/queues/dead?queue=work" -H "Authorization: Bearer $BUS_API_TOKEN"
+curl -X POST http://<BUS_IP>:8091/bus/queues/redrive -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"queue":"work"}'   # or "message_ids":[...]
+```
+
+### Swarm harness
+`python scripts/swarm_harness.py --agents 8 --items 120` starts a throwaway bus
+process and runs 8 agents (each with its own run token) through 120 items over
+HTTP: path-lock contention, one agent that crashes holding a lease, one that
+stalls past its lease and then tries to ack, and poison items that always
+fail. It exits non-zero unless every good item has exactly one effect and one
+ack, every poison item is dead-lettered, no two agents were inside one path
+at once, the late ack was refused and no work is left. `--url/--token` points
+it at any bus. Runs in this repo's dev container (2026-12-12, one run each,
+memory store unless noted; readings, not a benchmark):
+
+| agents / items / paths | good items done exactly once | poison dead-lettered | lock refusals | late acks refused | time |
+| --- | --- | --- | --- | --- | --- |
+| 8 / 120 / 3 | 116 / 116 | 4 / 4 | 330 | 1 / 1 | 2.9 s |
+| 8 / 120 / 3 (SQLite) | 116 / 116 | 4 / 4 | 298 | 1 / 1 | 3.7 s |
+| 32 / 1000 / 16 (2 crashers, 2 zombies) | 990 / 990 | 10 / 10 | 1140 | 2 / 2 | 20.6 s |
+
 ### Health check
 ```bash
 curl http://<BUS_IP>:8091/health
@@ -196,7 +227,7 @@ curl http://<BUS_IP>:8091/health
 
 Returns `status=ok` plus ops gauges: `uptime_seconds`, `messages_retained`,
 `queue_pending_count`, `queue_leased_count`, `jobs_active`, `version`,
-`git_sha` (when set), and `process_rss_bytes` when available.
+`git_sha` (when set), `queue_dead_count`, and `process_rss_bytes` when available.
 
 ### Metrics (JSON)
 ```bash
@@ -204,6 +235,7 @@ curl http://<BUS_IP>:8091/metrics
 ```
 
 Counters (`messages_posted`, `messages_polled`, `queue_claims`/`acks`/`nacks`,
+`queue_lease_expiries`, `queue_dead_lettered`, `queue_redriven`, `queue_full_refusals`,
 `orchestration_jobs`/`dispatches`), gauges (`messages_in_memory`,
 `jobs_in_memory`, `leased_messages`), and rolling avg timers
 (`post_latency_ms_avg`, `poll_latency_ms_avg`, `claim_latency_ms_avg`).
@@ -255,6 +287,11 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
 | `BUS_QUEUE_LEASE_SECONDS` | `60` | Default queue lease seconds |
 | `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` long-poll and lock waits |
+| `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
+| `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
+| `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |
+| `BUS_QUEUE_MAX_ITEMS` | `10000` | Pending + leased items per queue before new work gets `429` (`0` = no limit) |
+| `BUS_DEAD_LETTER_RETENTION_SECONDS` | `604800` | How long dead letters are kept |
 | `BUS_LOCK_TTL_DEFAULT_SECONDS` | `300` | Lock lease when `ttl_seconds` is omitted |
 | `BUS_LOCK_TTL_MAX_SECONDS` | `3600` | Cap for lock `ttl_seconds` |
 | `BUS_RUN_TTL_DEFAULT_SECONDS` | `3600` | Run expiry after last use |
