@@ -14,7 +14,7 @@ The plan of record for identity and coordination is
 | **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups merged into `dev` (#36, 2026-12-12) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
-| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering merged (#37, 2026-12-12); fan-out/fan-in jobs with orchestration jobs durable on SQLite and resumed after a restart on branch `iac-fanout1` (draft PR, 2026-12-12); no Postgres or event ledger |
+| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering merged (#37, 2026-12-12); fan-out/fan-in jobs with orchestration jobs durable on SQLite and resumed after a restart (#38, 2026-12-12); restart-safe plain steps and a timer for time gates on branch `iac-restart2` (draft PR, 2026-12-12); no Postgres or event ledger |
 
 KeyChain is **out of ladder scope** (not a bus dependency).
 
@@ -33,7 +33,43 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
 
-### Fan-out / fan-in jobs and durable orchestration (2026-12-12, branch `iac-fanout1`, draft PR into `dev`)
+### Restart-safe plain steps and time gates (2026-12-12, branch `iac-restart2`, draft PR into `dev`)
+
+- A plain step's queue item has an id derived from the job and the step;
+  the job record keeps `items: {step: {message_id, acked}}` and an ack
+  records `acked` in the same transaction that deletes the item. At startup
+  each open plain step is reconciled with the queue: pending/leased stays,
+  dead-lettered fails the step, missing and unacked is re-posted under its
+  id, acked never comes back. Old job records (no `items`) are left alone.
+- A plain step whose item is dead-lettered while the bus runs now fails
+  (reason names the dead letter; dependents skipped, job `failed`); before,
+  the job stayed `running` forever. Reposting a job id withdraws the old
+  job's unclaimed plain items too, and a plain step that finishes (status
+  message, timeout) before its item is claimed has the item withdrawn.
+- Time gates (`not_before_ts`, `min_delay_seconds`, `deadline_ts`) are kept
+  by `job_timer.DueTimer`: one thread that sleeps until the earliest gate of
+  any job (at most `BUS_JOB_TIMER_MAX_WAIT_SECONDS`, default 5), runs only
+  while some gate is ahead, and is re-armed by restored jobs. Timeouts and
+  the skipping of their dependents now happen in one pass (`advance`).
+- Fixed: on restore, a fan-out step whose `not_before_ts` passed while the
+  bus was down had each child posted twice (SQLite refused the second at
+  startup).
+- `/health` `jobs_next_gate_in_seconds`; counters
+  `orchestration_steps_reposted`, `orchestration_steps_dead_lettered`,
+  `orchestration_timer_dispatches`; job view `items`.
+- Harness `--scenario mixed --store sqlite --restart --gate-restart`: plan ->
+  40-child fan-out + 3 slow lint steps -> settle (2 s after the fan-out) ->
+  publish (`not_before_ts` 8 s after the post); SIGKILL mid fan-out (19–20
+  children left, 3 plain steps leased) and again 1.8–1.9 s before the
+  publish gate. Five runs: 40/40 children and 6/6 steps exactly once, job
+  completed, both gated steps posted 0.001–0.003 s after their gate, about
+  10.1 s each. Mutations caught: timer never poked (job never finishes);
+  restore re-posting acked or finished plain step items (steps done 2–3
+  times).
+- Gates: `pytest -q` 467 passed (428 before); `scripts/bus_smoke.sh` 25/25
+  locally on both stores (new: a gated step dispatched by the timer).
+
+### Fan-out / fan-in jobs and durable orchestration (2026-12-12, PR #38, merged into `dev`)
 
 - A step with `fan_out: {inputs, min_success?, max_attempts?, result_max_bytes?}`
   is dispatched as one `orchestration.child.assign` queue item per input

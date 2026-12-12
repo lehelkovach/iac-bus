@@ -318,16 +318,45 @@ dead-lettered fails the child, and a child whose item is gone without a
 result is posted again under its own id (ids are derived from the job, so a
 re-post cannot duplicate one). Barriers that can resolve are resolved and
 steps that became ready are dispatched. Finished jobs are kept 7 days.
-Plain steps' items are ordinary durable queue items; a plain step whose item
-was lost in a crash is not re-posted (its ack does not finish it, so the bus
-cannot tell lost from done).
+
+**Plain steps.** A plain step's item has an id derived from the job and the
+step (`step:` + nonce + step id; the job view lists them under `items`:
+`{step_id: {message_id, acked}}`). Its ack deletes the item and records
+`acked` in the job, in one transaction. A plain step still completes only by
+its status message; an ack alone does not complete it. A plain step whose
+item is dead-lettered (attempts used up, or `requeue: false`) **fails** at
+once, with `reason` "its queue item was dead-lettered: ...", and its
+dependents are skipped (before, the job stayed `running`). Redriving that
+item afterwards does not reopen the step. On start the bus reconciles each
+open plain step: an item pending or leased stays, a dead-lettered one fails
+the step, a missing one that was never acked is posted again under its id
+(counter `orchestration_steps_reposted`), and an acked one is never posted
+again, so no step is handed out twice because of a restart. A job record
+written by an older bus has no `items`; its dispatched plain steps are left
+as they were. Reposting a job id now also withdraws the old job's unclaimed
+plain step items, and a plain step that finishes (status message, timeout,
+dead letter) while its item is still unclaimed has the item withdrawn, so
+nobody runs a finished step (a leased item is left to its worker).
+
+**Time gates.** `not_before_ts` (a step is not dispatched before it),
+`depends_on[].min_delay_seconds` (seconds after the dependency completed) and
+`deadline_ts` (a step still pending after it is timed out and its dependents
+skipped) are kept by one timer thread (`job_timer.py`): each job notes its
+next gate whenever it changes, and the thread sleeps until the earliest one
+(at most `BUS_JOB_TIMER_MAX_WAIT_SECONDS` at a time), then dispatches what
+the clock made ready. No other job event is needed. With nothing due the
+thread exits; the next gate starts it again. After a restart (SQLite) the
+restored jobs re-arm it, and gates that passed while the bus was down take
+effect at once. `/health` `jobs_next_gate_in_seconds`; counter
+`orchestration_timer_dispatches`.
 
 ### GET /health
 Returns health plus ops gauges. Does not require authentication.
 Always includes `status=ok` when the process is serving.
 
 Fields include: `uptime_seconds`, `messages_retained`, `queue_pending_count`,
-`queue_leased_count`, `queue_dead_count`, `queue_unroutable_count`, `jobs_active`, `jobs_running`, `jobs_durable`, `locks_held`, `locks_durable`, `version`,
+`queue_leased_count`, `queue_dead_count`, `queue_unroutable_count`, `jobs_active`, `jobs_running`, `jobs_durable`,
+`jobs_next_gate_in_seconds`, `locks_held`, `locks_durable`, `version`,
 `git_sha`, `process_rss_bytes`.
 
 Example:
@@ -344,7 +373,8 @@ JSON metrics for tuning and live debug. Does not require authentication.
   `queue_claim_wait_timeouts`, `queue_claim_handoffs` (items handed to a waiting claim),
   `orchestration_jobs`, `orchestration_dispatches`, `orchestration_children_posted`,
   `orchestration_children_done`, `orchestration_children_failed`,
-  `orchestration_jobs_restored`, `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
+  `orchestration_jobs_restored`, `orchestration_steps_reposted`, `orchestration_steps_dead_lettered`,
+  `orchestration_timer_dispatches`, `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
   `locks_expired`
 - gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`,
   `runs_active`, `claim_waiters`
@@ -592,6 +622,7 @@ locks are released (`lock.released` events). Returns `locks_released`.
 | `BUS_QUEUE_MAX_ITEMS` | `10000` | Pending + leased items per queue before new work gets `429` (`0` = no limit) |
 | `BUS_DEAD_LETTER_RETENTION_SECONDS` | `604800` | How long dead letters are kept |
 | `BUS_FANOUT_MAX_CHILDREN` | `1000` | Most children one fan-out step may split into (also capped by `BUS_QUEUE_MAX_ITEMS`) |
+| `BUS_JOB_TIMER_MAX_WAIT_SECONDS` | `5` | The orchestration timer sleeps until the next time gate, at most this long at a time |
 | `BUS_LOCK_TTL_DEFAULT_SECONDS` | `300` | Lock lease when `ttl_seconds` is omitted |
 | `BUS_LOCK_TTL_MAX_SECONDS` | `3600` | Cap for lock `ttl_seconds` |
 | `BUS_RUN_TTL_DEFAULT_SECONDS` | `3600` | Run expiry after last use when `run_ttl_seconds` is omitted |
@@ -798,6 +829,9 @@ that every item is done exactly once (see README, "Swarm harness").
 both stores. `--scenario fanout` runs one fan-out job instead (60 children,
 two poison, a crashing agent), and with `--store sqlite --restart` kills the
 bus with SIGKILL halfway through and starts it again on the same file.
+`--scenario mixed` runs a job of plain steps, a fan-out and two time gates;
+`--store sqlite --restart --gate-restart` kills the bus mid fan-out and again
+while a gated step waits for its time.
 
 ## Troubleshooting
 - `401 Unauthorized`: check `BUS_API_TOKEN` and the `Authorization` header.

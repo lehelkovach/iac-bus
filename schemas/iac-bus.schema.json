@@ -367,6 +367,7 @@
     },
     "OrchestrationStepAssignment": {
       "type": "object",
+      "description": "A ready plain step, posted by the bus as a queue item whose id is derived from the job and the step (a restarted bus re-posts a lost one under the same id, and never one that was acked). Post orchestration.step.status to complete the step; an ack alone does not. A dead letter fails the step.",
       "required": [
         "job_id",
         "step"
