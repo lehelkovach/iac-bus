@@ -45,9 +45,17 @@ set), and for reads also what it sent. ``audience=None`` means no filter (the
 operator's view and internal callers). Addressed items are never dropped for
 lack of a member; ``list_addressed`` lets the bus report the unroutable ones.
 
+Orchestration jobs: each backend carries ``jobs``, where the bus saves a
+job's spec, its step states and its fan-out children. In memory it keeps
+nothing (the bus's own job table is the state); with SQLite the rows go to
+``orchestration_jobs`` and ``orchestration_children`` and a restarted bus
+rebuilds its jobs from them. ``ack_queue(..., child=row)`` deletes the item
+and records the child's result in one transaction, so a child is never both
+gone from the queue and missing its result.
+
 Both backends keep the message dict shape the HTTP API already returns, so
-switching backend never changes a response body. Orchestration job state and
-the metrics counters stay in memory in either mode.
+switching backend never changes a response body. The metrics counters stay
+in memory in either mode.
 """
 
 from __future__ import annotations
@@ -281,6 +289,7 @@ class MemoryStore(_QueuePolicy):
         self.locks = MemoryLockTable()
         self.runs = MemoryRunTable()
         self.a2a_tasks = MemoryA2ATaskTable()
+        self.jobs = MemoryJobTable()
 
     def close(self) -> None:
         return None
@@ -399,10 +408,12 @@ class MemoryStore(_QueuePolicy):
         return None, None, "not found"
 
     def ack_queue(
-        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False
+        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False,
+        child: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Ack: the work is done and the item leaves the queue.
-        (``requeue=True`` is the old spelling of a plain nack.)"""
+        (``requeue=True`` is the old spelling of a plain nack.) ``child`` is
+        the fan-out child row to save with the ack (durable stores only)."""
         if requeue:
             return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
         with self._lock:
@@ -593,11 +604,34 @@ CREATE TABLE IF NOT EXISTS durable_records (
     updated_at REAL NOT NULL,
     PRIMARY KEY (kind, key)
 );
+
+CREATE TABLE IF NOT EXISTS orchestration_jobs (
+    job_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    spec TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orchestration_children (
+    job_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    record TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (job_id, step_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_children_message ON orchestration_children(message_id);
 """
 
 # How long finished records are kept in the journal.
 ENDED_RUN_RETENTION_SECONDS = 7 * 86400
 FINISHED_TASK_RETENTION_SECONDS = 30 * 86400
+FINISHED_JOB_RETENTION_SECONDS = 7 * 86400
+JOB_RUNNING = "running"
 _TERMINAL_A2A = ("TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED")
 
 
@@ -657,6 +691,126 @@ class SqliteJournal:
                 self._conn.commit()
             removed += len(stale)
         return removed
+
+
+class MemoryJobTable:
+    """The memory store keeps no copy of orchestration jobs: the bus's own
+    job table is the state, and it is gone after a restart."""
+
+    durable = False
+
+    def save_job(self, job_id: str, spec: Dict[str, Any], state: Dict[str, Any], status: str,
+                 created_at: float, children: Tuple[Dict[str, Any], ...] = ()) -> None:
+        return None
+
+    def save_state(self, job_id: str, state: Dict[str, Any], status: str,
+                   children: Tuple[Dict[str, Any], ...] = ()) -> None:
+        return None
+
+    def save_children(self, children: List[Dict[str, Any]]) -> None:
+        return None
+
+    def delete_job(self, job_id: str) -> None:
+        return None
+
+    def load_jobs(self) -> List[Dict[str, Any]]:
+        return []
+
+    def load_children(self, job_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        return []
+
+    def prune(self, now: float) -> int:
+        return 0
+
+
+class SqliteJobTable:
+    """Orchestration jobs and fan-out children in SQLite (shares the store's
+    connection and lock). A job row holds the spec (written once) and the
+    state (step states, dispatched steps); a child row holds one child's
+    status and result, keyed by (job, step, index) and found by message id."""
+
+    durable = True
+
+    def __init__(self, conn: sqlite3.Connection, lock: "threading.RLock"):
+        self._conn = conn
+        self._lock = lock
+
+    def _write_children(self, children) -> None:
+        now = time.time()
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO orchestration_children (job_id, step_id, idx, message_id, status, record, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(c["job_id"], c["step_id"], int(c["index"]), c["message_id"], c["status"],
+              json.dumps(c, separators=(",", ":")), now) for c in children],
+        )
+
+    def _write_state(self, job_id: str, state: Dict[str, Any], status: str) -> None:
+        self._conn.execute("UPDATE orchestration_jobs SET state=?, status=?, updated_at=? WHERE job_id=?",
+                           (json.dumps(state, separators=(",", ":")), status, time.time(), job_id))
+
+    def save_job(self, job_id: str, spec: Dict[str, Any], state: Dict[str, Any], status: str,
+                 created_at: float, children: Tuple[Dict[str, Any], ...] = ()) -> None:
+        """A new job (replacing any earlier job with this id and its children)."""
+        with self._lock:
+            self._conn.execute("DELETE FROM orchestration_children WHERE job_id=?", (job_id,))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO orchestration_jobs (job_id, status, created_at, updated_at, spec, state) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (job_id, status, created_at, time.time(), json.dumps(spec, separators=(",", ":")),
+                 json.dumps(state, separators=(",", ":"))),
+            )
+            self._write_children(children)
+            self._conn.commit()
+
+    def save_state(self, job_id: str, state: Dict[str, Any], status: str,
+                   children: Tuple[Dict[str, Any], ...] = ()) -> None:
+        """Step states (and any child rows that changed with them) in one transaction."""
+        with self._lock:
+            self._write_state(job_id, state, status)
+            self._write_children(children)
+            self._conn.commit()
+
+    def save_children(self, children: List[Dict[str, Any]]) -> None:
+        with self._lock:
+            self._write_children(children)
+            self._conn.commit()
+
+    def delete_job(self, job_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM orchestration_children WHERE job_id=?", (job_id,))
+            self._conn.execute("DELETE FROM orchestration_jobs WHERE job_id=?", (job_id,))
+            self._conn.commit()
+
+    def load_jobs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id, status, created_at, spec, state FROM orchestration_jobs ORDER BY created_at ASC"
+            ).fetchall()
+        return [{"job_id": r["job_id"], "status": r["status"], "created_at": r["created_at"],
+                 "spec": json.loads(r["spec"]), "state": json.loads(r["state"])} for r in rows]
+
+    def load_children(self, job_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = "SELECT record FROM orchestration_children"
+        params: List[Any] = []
+        if job_id is not None:
+            sql += " WHERE job_id=?"
+            params.append(job_id)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY job_id, step_id, idx", params).fetchall()
+        return [json.loads(r["record"]) for r in rows]
+
+    def prune(self, now: float) -> int:
+        """Drop jobs that finished more than FINISHED_JOB_RETENTION_SECONDS ago."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id FROM orchestration_jobs WHERE status<>? AND updated_at < ?",
+                (JOB_RUNNING, now - FINISHED_JOB_RETENTION_SECONDS),
+            ).fetchall()
+            for row in rows:
+                self._conn.execute("DELETE FROM orchestration_children WHERE job_id=?", (row["job_id"],))
+                self._conn.execute("DELETE FROM orchestration_jobs WHERE job_id=?", (row["job_id"],))
+            self._conn.commit()
+        return len(rows)
 
 
 # Columns added after 0.2.0; a database written by an older bus gets them on open.
@@ -724,6 +878,9 @@ class SqliteStore(_QueuePolicy):
         self.locks = MemoryLockTable(journal=self.journal)
         self.runs = MemoryRunTable(journal=self.journal)
         self.a2a_tasks = MemoryA2ATaskTable(journal=self.journal)
+        # Tables created by _SCHEMA_SQL (an older file gets them on open).
+        self.jobs = SqliteJobTable(self._conn, self._lock)
+        self.jobs.prune(time.time())
 
     def close(self) -> None:
         with self._lock:
@@ -931,7 +1088,8 @@ class SqliteStore(_QueuePolicy):
         return self._row_to_message(row), None
 
     def ack_queue(
-        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False
+        self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False,
+        child: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if requeue:
             return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
@@ -940,6 +1098,8 @@ class SqliteStore(_QueuePolicy):
             if error:
                 return None, error
             self._conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
+            if child is not None:  # same transaction: gone from the queue <=> result recorded
+                self.jobs._write_children([child])
             self._conn.commit()
             return message, None
 

@@ -385,6 +385,49 @@ else
   bad "priority order expected urgent,plain got ${prio_order}"
 fi
 
+# 14) fan-out / fan-in: a job splits into 3 children; acks with results join
+#     into the next step's item, in input order
+FO_QUEUE="smoke-fanout-$$"
+fo_result="$(
+  FO_QUEUE="${FO_QUEUE}" FO_JOB="smoke-fanout-$$" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, urllib.request
+base, token, queue, job_id = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["FO_QUEUE"], os.environ["FO_JOB"]
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+job = {"job_id": job_id, "steps": [
+    {"id": "map", "queue": queue, "fan_out": {"inputs": [{"n": 1}, {"n": 2}, {"n": 3}]}},
+    {"id": "reduce", "queue": queue, "depends_on": ["map"]}]}
+call("/bus/messages", {"type": "orchestration.job", "sender": "smoke", "message": {"job": job}})
+out = {"children": 0}
+for _ in range(4):
+    status, body = call("/bus/queues/claim", {"queue": queue, "worker": "smoke-fanout", "lease_seconds": 30})
+    if status != 200:
+        break
+    item = body["message"]
+    ack = {"queue": queue, "message_id": item["id"], "worker": "smoke-fanout", "lease_id": item["lease_id"]}
+    if item["type"] == "orchestration.child.assign":
+        out["children"] += 1
+        ack["result"] = item["message"]["input"]["n"] * 10
+    else:
+        out["fan_in"] = item["message"].get("fan_in", {}).get("map", {}).get("results")
+    call("/bus/queues/ack", ack)
+call("/bus/messages", {"type": "orchestration.step.status", "sender": "smoke",
+                       "message": {"job_id": job_id, "step_id": "reduce", "status": "completed"}})
+out["status"] = call("/bus/orchestration/jobs/" + job_id)[1].get("status")
+print(json.dumps(out))
+PY
+)"
+fo_ok="$(printf '%s' "${fo_result}" | json_get 'd.get("children")==3 and d.get("fan_in")==[10,20,30] and d.get("status")=="completed"')"
+if [[ "${fo_ok}" == "True" ]]; then
+  ok "fan-out job: 3 children acked with results, joined in order into the next step"
+else
+  bad "fan-out job (${fo_result})"
+fi
+
 echo
 echo "Smoke summary: ${pass} passed, ${fail} failed"
 if [[ "${fail}" -ne 0 ]]; then

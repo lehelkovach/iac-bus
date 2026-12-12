@@ -270,13 +270,28 @@ memory store unless noted; readings, not a benchmark):
 | 8 / 120 / 3 + 25 routed (memory) | 141 / 141, 0 misrouted | 4 / 4 | 341 | 1 / 1 | 4.5 s |
 | 8 / 120 / 3 + 25 routed (SQLite) | 141 / 141, 0 misrouted | 4 / 4 | 332 | 1 / 1 | 4.8 s |
 
+`--scenario fanout` runs one orchestration job instead: a `map` step fanned
+out into `--children` items (default 60, 2 of them poison, `min_success` 58)
+and a `reduce` step that receives the join, across 8 long-polling agents
+(one crashes holding a child). With `--store sqlite --restart` the bus is
+killed (SIGKILL) once half the children are acked and started again on the
+same file. It exits non-zero unless every good child's side effect happened
+exactly once, the join holds each child's result from that effect in input
+order, the poison children are the step's failed children and the only dead
+letters, `reduce` ran once with the full join, and the job completed. Five
+SQLite restart runs (2026-12-12, dev container): 58 / 58 children exactly
+once, 2 / 2 poison dead-lettered, 20–29 children still to do at the kill,
+0.16–0.23 s down, 13–14 agent calls cut and retried, about 6.2 s each; in
+one run an ack landed just before the kill and its reply was lost, and the
+child was still joined once.
+
 ### Health check
 ```bash
 curl http://<BUS_IP>:8091/health
 ```
 
 Returns `status=ok` plus ops gauges: `uptime_seconds`, `messages_retained`,
-`queue_pending_count`, `queue_leased_count`, `jobs_active`, `version`,
+`queue_pending_count`, `queue_leased_count`, `jobs_active`, `jobs_running`, `jobs_durable`, `version`,
 `git_sha` (when set), `queue_dead_count`, `queue_unroutable_count` (addressed
 items with no live member), and `process_rss_bytes` when available.
 
@@ -288,7 +303,7 @@ curl http://<BUS_IP>:8091/metrics
 Counters (`messages_posted`, `messages_polled`, `queue_claims`/`acks`/`nacks`,
 `queue_lease_expiries`, `queue_dead_lettered`, `queue_redriven`, `queue_full_refusals`,
 `queue_claim_requests`/`waits`/`wait_timeouts`/`handoffs`,
-`orchestration_jobs`/`dispatches`), gauges (`messages_in_memory`,
+`orchestration_jobs`/`dispatches`/`children_posted`/`children_done`/`children_failed`/`jobs_restored`), gauges (`messages_in_memory`,
 `jobs_in_memory`, `leased_messages`), and rolling avg timers
 (`post_latency_ms_avg`, `poll_latency_ms_avg`, `claim_latency_ms_avg`).
 `/health` and `/metrics` do not require auth.
@@ -359,9 +374,10 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `IAC_BUS_STORE` | `memory` | Storage backend: `memory` (state lost on restart) or `sqlite` |
 | `IAC_BUS_DB` | `iac-bus.db` | SQLite file path when `IAC_BUS_STORE=sqlite` (parent dir is created) |
 
-With `IAC_BUS_STORE=sqlite`, messages, queue leases and agent registrations
-survive a restart; orchestration job state and `/metrics` counters stay
-in-process. The HTTP API is identical in both modes.
+With `IAC_BUS_STORE=sqlite`, messages, queue leases, agent registrations,
+locks, runs, A2A tasks and orchestration jobs (with their fan-out children
+and results) survive a restart; `/metrics` counters stay in-process. The
+HTTP API is identical in both modes.
 
 ## Local Run
 ```bash
@@ -458,6 +474,7 @@ JSON schema definitions for the message protocol and queue endpoints live in
 Protocol v1.1 adds orchestration message types:
 - `orchestration.job`
 - `orchestration.step.assign`
+- `orchestration.child.assign` (one fan-out child; posted by the bus)
 - `orchestration.step.status`
 
 ## Universal Agent Contract
@@ -531,6 +548,44 @@ Example:
   ]
 }
 ```
+
+### Fan-out / fan-in
+
+A step with `fan_out.inputs` splits into one queue item per input
+(`orchestration.child.assign`, at most `BUS_FANOUT_MAX_CHILDREN`, default
+1000). Children are ordinary queue items: the step's queue, priority and
+`metadata.recipient`/`group` apply, and so do leases, retries and dead
+letters (`fan_out.max_attempts`). A worker finishes a child by acking it with
+a `result` (compact JSON, at most `fan_out.result_max_bytes`, default 4096;
+larger is refused with 413 and the child stays leased). Steps that depend on
+the fan-out step get the join in their item under `fan_in`:
+
+```json
+{"job_id": "squares", "steps": [
+  {"id": "map", "queue": "workers",
+   "fan_out": {"inputs": [{"n": 1}, {"n": 2}, {"n": 3}], "min_success": 2, "max_attempts": 3}},
+  {"id": "reduce", "queue": "workers", "depends_on": ["map"]}
+]}
+```
+
+Partial failure: a dead-lettered child has failed. The step completes when
+no child is still out and at least `min_success` (default: all) were acked;
+it fails as soon as more than `count - min_success` have failed, without
+waiting for the rest: unclaimed children are withdrawn, a leased one may
+finish but is not joined, and the steps that needed it are skipped, so the
+job ends (`failed`) instead of hanging. A dead child redriven before the step
+resolves is waited for again. `GET /bus/orchestration/jobs/<id>` shows
+`status` (running/completed/failed/canceled), step counts, and per fan-out
+step the done/failed/pending counts, the failed children and the results in
+input order (`?results=false` leaves them out). A fan-out step cannot be
+marked `completed` by a status message (409); `failed`/`skipped` aborts it.
+
+With SQLite, jobs survive a restart: a child leased before the restart stays
+leased to its worker, a child acked before it is never handed out again (the
+ack and its result are written in one transaction), and children whose item
+went missing are posted again under the same id. `python
+scripts/swarm_harness.py --scenario fanout --store sqlite --restart` kills
+the bus halfway through a 60-child job and checks all of that.
 
 ## Agent Collaboration Guide (Master / Slave / Sibling)
 

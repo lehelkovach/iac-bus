@@ -14,7 +14,7 @@ The plan of record for identity and coordination is
 | **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups merged into `dev` (#36, 2026-12-12) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
-| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering on branch `iac-longpoll1` (draft PR, 2026-12-12); orchestration jobs still in memory; no Postgres or event ledger |
+| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering merged (#37, 2026-12-12); fan-out/fan-in jobs with orchestration jobs durable on SQLite and resumed after a restart on branch `iac-fanout1` (draft PR, 2026-12-12); no Postgres or event ledger |
 
 KeyChain is **out of ladder scope** (not a bus dependency).
 
@@ -33,7 +33,45 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
 
-### Long-poll claims and priority (2026-12-12, branch `iac-longpoll1`, draft PR into `dev`)
+### Fan-out / fan-in jobs and durable orchestration (2026-12-12, branch `iac-fanout1`, draft PR into `dev`)
+
+- A step with `fan_out: {inputs, min_success?, max_attempts?, result_max_bytes?}`
+  is dispatched as one `orchestration.child.assign` queue item per input
+  (1..`BUS_FANOUT_MAX_CHILDREN`, default 1000; inputs at most 16 KiB each).
+  Children are ordinary items: the step's queue, priority and routing,
+  leases, retries and dead letters apply.
+- An ack with `result` finishes a child (compact JSON at most
+  `result_max_bytes`, default 4096, limit 65536; larger is `413` and the
+  child stays leased). A dead letter fails it; a redrive before the step
+  resolves reopens it.
+- Policy: the step completes when no child is out and at least
+  `min_success` (default all) succeeded; it fails as soon as more than
+  `N - min_success` have failed (unclaimed children withdrawn, a leased one
+  finishes unjoined). Failed, timed-out or skipped steps now skip their
+  pending dependents, so a job ends instead of hanging (this applies to
+  plain jobs too). Dependent steps get `fan_in[step]` (results in input
+  order, failed children). `GET /bus/orchestration/jobs/{id}` adds `status`,
+  `progress` and per fan-out step the counts and join (`?results=false`).
+  A status message cannot complete a fan-out step (409); failed/skipped
+  aborts it.
+- SQLite: tables `orchestration_jobs` and `orchestration_children` (older
+  files get them on open); a child's ack and its result are one
+  transaction; at startup the bus reloads jobs and reconciles children
+  against the queue (pending/leased stay, dead ones fail, missing ones are
+  re-posted under their derived id). `/health` `jobs_running`,
+  `jobs_durable`; counters `orchestration_children_posted|done|failed`,
+  `orchestration_jobs_restored`.
+- Harness `--scenario fanout`: 60 children (2 poison, `min_success` 58),
+  8 long-polling agents (1 crasher), SIGKILL + restart on SQLite once half
+  the children are acked. Five runs: 58/58 exactly once, 2/2 dead-lettered
+  and listed as the step's failures, 20–29 children left at the kill,
+  0.16–0.23 s down, job completed in about 6.2 s. Mutations caught:
+  re-posting acked children on restore (every acked child run twice), and
+  no restore (job lost).
+- Gates: `pytest -q` 428 passed (371 before); `scripts/bus_smoke.sh` 24/24
+  locally on both stores (new: fan-out job joined into the next step).
+
+### Long-poll claims and priority (2026-12-12, PR #37, merged into `dev`)
 
 - `wait_seconds` on `POST /bus/queues/claim` (capped at
   `BUS_WAIT_SECONDS_MAX`): with nothing claimable for the caller it blocks

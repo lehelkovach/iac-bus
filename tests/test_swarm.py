@@ -164,3 +164,57 @@ def test_the_harness_catches_low_priority_work_jumping_urgent_work():
     report = swarm.report(True, set(), {"queue_pending_count": 0, "queue_leased_count": 0}, 1.0)
     assert report["urgent_jumped_by_low"] == 1
     assert any("low-priority item low was handed out before urgent work" in f for f in report["failures"])
+
+
+def test_a_fan_out_job_survives_a_bus_restart_mid_job():
+    """One job fans out 60 children (2 of them poison) to 8 long-polling
+    agents on SQLite; the bus is killed (SIGKILL) and started again on the
+    same file halfway through. Every good child is done exactly once, the
+    poison children are dead-lettered and listed as the step's failures
+    (min_success 58), the join is complete and correct, the reduce step gets
+    it, and the job finishes after the restart."""
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store="sqlite", env={"BUS_MAX_MESSAGES": "50"}) as bus:
+        report = harness.FanOutSwarm(bus.url, token, agents=8, children=60, poison=2, crashers=1,
+                                     lease_seconds=4.0, max_attempts=3, wait_seconds=2.0,
+                                     restart=bus.restart, timeout=90).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["restarts"] == 1 and report["children_left_at_restart"] > 0
+    assert report["children_done_exactly_once"] == report["good_children"] == 58
+    assert report["joined_results"] == 58 and report["dead_lettered"] == 2
+    assert report["failed_children"] == report["poison_indices"]
+    assert report["job_status"] == "completed" and report["reduce_runs"] == 1
+    assert report["reduce_sum"] == report["expected_sum"]
+    assert report["items_redelivered"] >= 1  # the crasher's child at least
+
+
+def test_a_fan_out_job_on_the_memory_store():
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store="memory") as bus:
+        report = harness.FanOutSwarm(bus.url, token, agents=8, children=40, poison=1, crashers=1,
+                                     lease_seconds=1.5, max_attempts=2, timeout=60).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["restarts"] == 0 and report["children_done_exactly_once"] == 39
+    assert report["job_status"] == "completed" and report["reduce_sum"] == report["expected_sum"]
+
+
+def test_the_fan_out_harness_catches_a_child_run_twice_and_a_bad_join():
+    swarm = harness.FanOutSwarm("http://unused", "t", agents=3, children=3, poison=1, crashers=0)
+    poison = swarm.poison_indices[0]
+    good = [i for i in range(3) if i != poison]
+    swarm.effects = {good[0]: ["a", "b"], good[1]: ["c"]}
+    swarm.acked = {good[0]: ["b"], good[1]: ["c"]}
+    swarm.reduce_effects = ["a"]
+    swarm.reduce_sum = 0
+    job = {"status": "completed", "fan_out": {"map": {
+        "done": 2, "failed": 1, "pending": 0,
+        "results": [None if i == poison else {"n": i, "square": i * i, "by": "a"} for i in range(3)],
+        "failed_children": [{"index": poison, "message_id": "x", "error": "poison"}]}}}
+    report = swarm.report(True, job, {"x"}, {"queue_pending_count": 0, "queue_leased_count": 0}, 1.0)
+    failures = " | ".join(report["failures"])
+    assert not report["ok"]
+    assert f"child {good[0]}: 2 effects" in failures
+    assert f"child {good[1]}: joined result by a" in failures  # the join must come from the child's own effect
+    assert "reduce sum" in failures

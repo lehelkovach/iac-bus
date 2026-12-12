@@ -53,9 +53,19 @@ were ever inside one path at once, at least one lock conflict was refused,
 every crasher's and zombie's item was redelivered, every zombie's late ack
 was refused, and the bus reports no pending or leased work left.
 
+``--scenario fanout`` runs ``FanOutSwarm`` instead: one orchestration job
+whose ``map`` step fans out into ``children`` queue items (some poison) and
+whose ``reduce`` step receives the join. With ``--restart`` (SQLite) the bus
+process is killed and started again on the same database halfway through.
+It passes when every good child's side effect happened exactly once, the
+join holds every good child's result (from that one effect) in input order,
+the poison children are dead-lettered and listed as the step's failures,
+the reduce step ran once with the full join, and the job completed.
+
 Run it against a fresh local bus process (the default), or any bus:
 
     python scripts/swarm_harness.py --agents 8 --items 120
+    python scripts/swarm_harness.py --scenario fanout --store sqlite --restart
     python scripts/swarm_harness.py --url http://127.0.0.1:8101 --token devtoken
 
 It prints a JSON report and exits 1 when an invariant fails.
@@ -126,6 +136,10 @@ class LocalBus:
 
     def __enter__(self) -> "LocalBus":
         self.log = open(Path(self._tmp.name) / "bus.log", "w")
+        self._start()
+        return self
+
+    def _start(self) -> None:
         self.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py")], cwd=str(ROOT), env=self.env,
                                      stdout=self.log, stderr=subprocess.STDOUT)
         probe = requests.Session()
@@ -136,11 +150,24 @@ class LocalBus:
                 raise RuntimeError("bus process exited at startup; log: " + self.log_text())
             try:
                 if probe.get(self.url + "/health", timeout=1).status_code == 200:
-                    return self
+                    return
             except requests.RequestException:
                 pass
-            time.sleep(0.1)
+            time.sleep(0.05)
         raise RuntimeError("bus did not answer /health within 20s")
+
+    def restart(self, hard: bool = True) -> float:
+        """Stop the bus process (SIGKILL by default: a crash, nothing flushed
+        on the way out) and start a new one on the same port and database.
+        Returns the seconds it was down."""
+        stopped = time.time()
+        if self.proc and self.proc.poll() is None:
+            (self.proc.kill if hard else self.proc.terminate)()
+            self.proc.wait(timeout=10)
+        self.log.write(f"--- bus restarted ({'SIGKILL' if hard else 'SIGTERM'}) ---\n")
+        self.log.flush()
+        self._start()
+        return time.time() - stopped
 
     def log_text(self) -> str:
         self.log.flush()
@@ -612,6 +639,298 @@ class Swarm:
         }
 
 
+class FanOutSwarm:
+    """One orchestration job fanned out over a swarm, optionally across a bus restart.
+
+    The lead posts a job: ``map`` fans out into ``children`` items
+    (``{"n": i, "poison": bool}``; ``min_success`` = the good ones,
+    ``max_attempts`` each), ``reduce`` depends on ``map``. Agents long-poll
+    the queue. For a child they renew the lease, record the side effect
+    (``effects``), then ack with ``{"n", "square", "by"}``; a poison child is
+    nacked every time; a crasher claims one item and vanishes. The agent
+    that gets ``reduce`` checks the join it carries, sums the squares, posts
+    the step's status and acks. With ``restart`` (a callable, e.g.
+    ``LocalBus.restart``), the harness restarts the bus once ``restart_after``
+    of the good children are acked; agents ride out the gap by retrying
+    calls that fail to connect."""
+
+    def __init__(self, url: str, token: str, agents: int = 8, children: int = 60, poison: int = 2,
+                 crashers: int = 1, lease_seconds: float = 4.0, max_attempts: int = 3, wait_seconds: float = 2.0,
+                 work_seconds: float = 0.05, restart: Optional[Any] = None, restart_after: float = 0.5,
+                 timeout: float = 90.0):
+        if crashers >= agents:
+            raise ValueError("at least one well-behaved agent is needed")
+        if poison >= children:
+            raise ValueError("at least one good child is needed")
+        self.url, self.token = url, token
+        self.n_agents, self.n_children, self.crashers = agents, children, crashers
+        self.lease_seconds, self.max_attempts, self.wait_seconds = lease_seconds, max_attempts, wait_seconds
+        self.work_seconds, self.timeout = work_seconds, timeout
+        self.restart_fn, self.restart_after = restart, restart_after
+        tag = uuid.uuid4().hex[:8]
+        self.queue, self.job_id = f"fanout-{tag}", f"fanout-{tag}"
+        self.handle_prefix = f"fanout.{tag}.agent"
+        self.poison_indices = sorted({(k + 1) * children // (poison + 1) for k in range(poison)})
+        self.good = [i for i in range(children) if i not in self.poison_indices]
+        self.expected_sum = sum(i * i for i in self.good)
+        self._mutex = threading.Lock()
+        self.stop = threading.Event()
+        self.effects: Dict[int, List[str]] = collections.defaultdict(list)  # child index -> agents
+        self.acked: Dict[int, List[str]] = collections.defaultdict(list)  # acks answered 200
+        self.ack_reply_lost: Dict[int, List[str]] = collections.defaultdict(list)  # acked, then the bus went away
+        self.deliveries: Dict[int, List[str]] = collections.defaultdict(list)
+        self.reduce_effects: List[str] = []
+        self.reduce_join: Optional[Dict[str, Any]] = None
+        self.reduce_sum: Optional[int] = None
+        self.abandoned: List[int] = []
+        self.lost_leases = 0
+        self.connection_errors = 0
+        self.restarts = 0
+        self.children_left_at_restart: Optional[int] = None
+        self.downtime: Optional[float] = None
+        self.errors: List[str] = []
+        self.buses: Dict[int, Bus] = {}
+
+    def name(self, index: int) -> str:
+        return f"fanout.agent.{index}"
+
+    def _call(self, bus: Bus, path: str, body: Optional[Dict[str, Any]] = None) -> Tuple[requests.Response, bool]:
+        """POST (or GET with no body), riding out a bus restart: a call that
+        cannot connect is retried for up to 30 s. Returns the response and
+        whether an earlier try was cut off (its effect on the bus is unknown)."""
+        interrupted = False
+        deadline = time.time() + 30
+        while True:
+            try:
+                resp = bus.post(path, body) if body is not None else bus.get(path)
+                return resp, interrupted
+            except requests.RequestException:
+                interrupted = True
+                with self._mutex:
+                    self.connection_errors += 1
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.1)
+
+    def _done_count(self) -> int:
+        with self._mutex:
+            return len({i for i in self.good if self.acked.get(i) or self.ack_reply_lost.get(i)})
+
+    # ------------------------------------------------------------------ setup
+    def setup(self) -> None:
+        lead = Bus(self.url, self.token)
+        for i in range(self.n_agents):
+            resp = lead.post("/agents/register", {"handle": f"{self.handle_prefix}.{i}", "role": "worker",
+                                                  "medium": "automation"})
+            if resp.status_code != 201:
+                raise RuntimeError(f"register agent {i}: HTTP {resp.status_code} {resp.text[:200]}")
+            self.buses[i] = Bus(self.url, resp.json()["run_token"])
+        inputs = [{"n": i, "poison": i in self.poison_indices} for i in range(self.n_children)]
+        job = {"job_id": self.job_id, "name": "fan-out swarm", "steps": [
+            {"id": "map", "queue": self.queue, "fan_out": {
+                "inputs": inputs, "min_success": len(self.good), "max_attempts": self.max_attempts}},
+            {"id": "reduce", "queue": self.queue, "depends_on": ["map"]},
+        ]}
+        resp = lead.post("/bus/messages", {"type": "orchestration.job", "sender": "fanout.lead",
+                                           "channel": "fanout", "message": {"job": job}})
+        if resp.status_code != 201:
+            raise RuntimeError(f"post job: HTTP {resp.status_code} {resp.text[:200]}")
+
+    # ----------------------------------------------------------------- agents
+    def _finish(self, bus: Bus, item: Dict[str, Any], verb: str, **extra: Any) -> Tuple[requests.Response, bool]:
+        body = {"queue": self.queue, "message_id": item["id"], "lease_id": item["lease_id"]}
+        body.update(extra)
+        return self._call(bus, f"/bus/queues/{verb}", body)
+
+    def _child(self, bus: Bus, me: str, item: Dict[str, Any]) -> None:
+        index = item["message"]["child"]["index"]
+        data = item["message"]["input"]
+        if data.get("poison"):
+            self._finish(bus, item, "nack", requeue=True, reason=f"poison child {index}")
+            return
+        time.sleep(self.work_seconds)
+        renew, _ = self._finish(bus, item, "renew", lease_seconds=max(self.lease_seconds, 5))
+        if renew.status_code != 200:
+            with self._mutex:
+                self.lost_leases += 1
+            return
+        with self._mutex:
+            self.effects[index].append(me)
+        result = {"n": data["n"], "square": data["n"] * data["n"], "by": me}
+        ack, interrupted = self._finish(bus, item, "ack", result=result)
+        with self._mutex:
+            if ack.status_code == 200:
+                self.acked[index].append(me)
+            elif interrupted and ack.status_code == 404:
+                self.ack_reply_lost[index].append(me)  # the first try went through; the final check decides
+            else:
+                self.errors.append(f"{me} ack of child {index}: HTTP {ack.status_code} {ack.text[:200]}")
+
+    def _reduce(self, bus: Bus, me: str, item: Dict[str, Any]) -> None:
+        join = (item["message"].get("fan_in") or {}).get("map") or {}
+        renew, _ = self._finish(bus, item, "renew", lease_seconds=max(self.lease_seconds, 5))
+        if renew.status_code != 200:
+            with self._mutex:
+                self.lost_leases += 1
+            return
+        total = sum(r["square"] for r in join.get("results") or [] if r)
+        with self._mutex:
+            self.reduce_effects.append(me)
+            self.reduce_join, self.reduce_sum = join, total
+        status, _ = self._call(bus, "/bus/messages", {
+            "type": "orchestration.step.status", "channel": "fanout",
+            "message": {"job_id": self.job_id, "step_id": "reduce", "status": "completed", "result": {"sum": total}}})
+        if status.status_code != 201:
+            with self._mutex:
+                self.errors.append(f"{me} reduce status: HTTP {status.status_code} {status.text[:200]}")
+        self._finish(bus, item, "ack", result={"sum": total})
+
+    def agent(self, index: int) -> None:
+        me = self.name(index)
+        bus = self.buses[index]
+        try:
+            while not self.stop.is_set():
+                resp, _ = self._call(bus, "/bus/queues/claim", {"queue": self.queue, "lease_seconds": self.lease_seconds,
+                                                                "wait_seconds": self.wait_seconds})
+                if resp.status_code == 204:
+                    continue
+                if resp.status_code != 200:
+                    raise RuntimeError(f"claim: HTTP {resp.status_code} {resp.text[:200]}")
+                item = resp.json()["message"]
+                if item["type"] == "orchestration.child.assign":
+                    with self._mutex:
+                        self.deliveries[item["message"]["child"]["index"]].append(me)
+                    if index < self.crashers:
+                        with self._mutex:
+                            self.abandoned.append(item["message"]["child"]["index"])
+                        return  # gone without a word; the lease must run out
+                    self._child(bus, me, item)
+                elif item["type"] == "orchestration.step.assign" and item["message"]["step"]["id"] == "reduce":
+                    self._reduce(bus, me, item)
+                else:
+                    raise RuntimeError(f"unexpected item {item['type']}")
+        except Exception as exc:  # noqa: BLE001 - every failure belongs in the report
+            with self._mutex:
+                self.errors.append(f"{me}: {exc!r}")
+
+    # -------------------------------------------------------------------- run
+    def run(self) -> Dict[str, Any]:
+        started = time.time()
+        self.setup()
+        lead = Bus(self.url, self.token)
+        threads = [threading.Thread(target=self.agent, args=(i,), daemon=True) for i in range(self.n_agents)]
+        for t in threads:
+            t.start()
+        job: Dict[str, Any] = {}
+        finished = False
+        while time.time() - started < self.timeout and not self.errors:
+            done = self._done_count()
+            if self.restart_fn is not None and not self.restarts and done >= self.restart_after * len(self.good):
+                self.children_left_at_restart = len(self.good) - done
+                self.downtime = self.restart_fn()
+                self.restarts += 1
+            resp, _ = self._call(lead, f"/bus/orchestration/jobs/{self.job_id}?results=false")
+            if resp.status_code == 200 and resp.json().get("status") != "running":
+                finished = True
+                break
+            time.sleep(0.1)
+        self.stop.set()
+        for t in threads:
+            t.join(timeout=30)
+        resp, _ = self._call(lead, f"/bus/orchestration/jobs/{self.job_id}")
+        job = resp.json() if resp.status_code == 200 else {"error": resp.text[:200]}
+        dead, _ = self._call(lead, f"/bus/queues/dead?queue={self.queue}&limit=1000")
+        dead_ids = {m["id"] for m in dead.json().get("messages", [])} if dead.status_code == 200 else set()
+        health = lead.get("/health").json()
+        return self.report(finished, job, dead_ids, health, time.time() - started)
+
+    def report(self, finished: bool, job: Dict[str, Any], dead_ids: set, health: Dict[str, Any],
+               elapsed: float) -> Dict[str, Any]:
+        failures: List[str] = []
+        if not finished:
+            failures.append(f"the job did not finish within {self.timeout}s")
+        if job.get("status") != "completed":
+            failures.append(f"job status {job.get('status')!r}, expected 'completed'")
+        fan = (job.get("fan_out") or {}).get("map") or {}
+        results = fan.get("results") or []
+        if len(results) != self.n_children:
+            failures.append(f"join has {len(results)} results, expected {self.n_children}")
+        joined = 0
+        for i in self.good:
+            effects = self.effects.get(i, [])
+            if len(effects) != 1:
+                failures.append(f"child {i}: {len(effects)} effects {effects}")
+            acks = self.acked.get(i, []) + self.ack_reply_lost.get(i, [])
+            if len(acks) != 1:
+                failures.append(f"child {i}: {len(acks)} acks {acks}")
+            got = results[i] if i < len(results) else None
+            if got is None:
+                failures.append(f"child {i}: missing from the join")
+            elif got.get("n") != i or got.get("square") != i * i or got.get("by") not in effects:
+                failures.append(f"child {i}: joined result by {got.get('by')} {got} does not come from "
+                                f"its side effect (by {effects})")
+            elif len(effects) == 1:
+                joined += 1
+        failed = sorted(c["index"] for c in fan.get("failed_children") or [])
+        if failed != self.poison_indices:
+            failures.append(f"failed children {failed} != poison children {self.poison_indices}")
+        for i in self.poison_indices:
+            if self.effects.get(i):
+                failures.append(f"poison child {i} was done")
+            if i < len(results) and results[i] is not None:
+                failures.append(f"poison child {i} has a joined result")
+        poison_ids = {c["message_id"] for c in fan.get("failed_children") or []}
+        if dead_ids != poison_ids:
+            failures.append(f"dead letters {len(dead_ids)} != the step's failed children {len(poison_ids)}")
+        if (fan.get("done"), fan.get("failed"), fan.get("pending")) != (len(self.good), len(self.poison_indices), 0):
+            failures.append(f"barrier counts done={fan.get('done')} failed={fan.get('failed')} "
+                            f"pending={fan.get('pending')}")
+        if len(self.reduce_effects) != 1:
+            failures.append(f"reduce ran {len(self.reduce_effects)} times {self.reduce_effects}")
+        if self.reduce_sum != self.expected_sum:
+            failures.append(f"reduce sum {self.reduce_sum} != expected {self.expected_sum}")
+        if self.reduce_join is not None and self.reduce_join.get("results") != results:
+            failures.append("the reduce step was handed a different join than the job reports")
+        if len(self.abandoned) != self.crashers:
+            failures.append(f"{len(self.abandoned)} children abandoned, expected {self.crashers}")
+        for i in self.abandoned:
+            if len(self.deliveries.get(i, [])) < 2:
+                failures.append(f"child {i} abandoned by a crasher was never redelivered")
+        if self.restart_fn is not None and self.restarts != 1:
+            failures.append(f"{self.restarts} restarts, expected 1")
+        if self.restarts and not self.children_left_at_restart:
+            failures.append("the restart came after every child was done: it proves nothing")
+        if health.get("queue_pending_count") or health.get("queue_leased_count"):
+            failures.append(f"bus still holds work: pending={health.get('queue_pending_count')} "
+                            f"leased={health.get('queue_leased_count')}")
+        failures.extend(self.errors)
+        return {
+            "ok": not failures,
+            "failures": failures[:50],
+            "agents": self.n_agents, "children": self.n_children, "good_children": len(self.good),
+            "poison_indices": self.poison_indices, "crashers": self.crashers,
+            "children_done_exactly_once": sum(1 for i in self.good if len(self.effects.get(i, [])) == 1
+                                              and len(self.acked.get(i, []) + self.ack_reply_lost.get(i, [])) == 1),
+            "joined_results": joined,
+            "failed_children": failed,
+            "dead_lettered": len(dead_ids),
+            "deliveries": sum(len(d) for d in self.deliveries.values()),
+            "items_redelivered": sum(1 for d in self.deliveries.values() if len(d) > 1),
+            "lost_leases": self.lost_leases,
+            "restarts": self.restarts,
+            "children_left_at_restart": self.children_left_at_restart,
+            "downtime_seconds": round(self.downtime, 2) if self.downtime is not None else None,
+            "calls_cut_by_restart": self.connection_errors,
+            "acks_whose_reply_was_lost": sum(len(v) for v in self.ack_reply_lost.values()),
+            "job_status": job.get("status"),
+            "reduce_runs": len(self.reduce_effects),
+            "reduce_sum": self.reduce_sum, "expected_sum": self.expected_sum,
+            "agents_that_did_work": len({who for whos in self.effects.values() for who in whos}),
+            "elapsed_seconds": round(elapsed, 2),
+            "bus_version": health.get("version"),
+        }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", help="bus to test; default: start a fresh local bus process")
@@ -633,7 +952,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--wait", type=float, default=2.0, help="claim long-poll seconds (0 = poll every 20 ms)")
     ap.add_argument("--idle", type=float, default=1.0, help="seconds the agents idle before any work is posted")
     ap.add_argument("--urgent", type=int, default=6, help="priority-9 items the lead posts halfway through")
+    ap.add_argument("--scenario", default="swarm", choices=("swarm", "fanout"))
+    ap.add_argument("--children", type=int, default=60, help="fanout: children of the map step")
+    ap.add_argument("--restart", action="store_true", help="fanout: kill and restart the local bus halfway")
     args = ap.parse_args(argv)
+    if args.scenario == "fanout":
+        return _main_fanout(args)
     kwargs = dict(agents=args.agents, items=args.items, paths=args.paths, poison=args.poison,
                   crashers=args.crashers, zombies=args.zombies, lease_seconds=args.lease,
                   max_attempts=args.max_attempts, timeout=args.timeout, direct=args.direct,
@@ -646,6 +970,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         # A small message cap proves lock-event chatter cannot evict queued work.
         with LocalBus(token, store=args.store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
             report = Swarm(bus.url, token, **kwargs).run()
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def _main_fanout(args: argparse.Namespace) -> int:
+    kwargs = dict(agents=args.agents, children=args.children, poison=min(args.poison, 2), crashers=args.crashers,
+                  lease_seconds=max(args.lease, 4.0), max_attempts=args.max_attempts, wait_seconds=args.wait,
+                  timeout=args.timeout)
+    if args.url:
+        report = FanOutSwarm(args.url, args.token, **kwargs).run()
+    else:
+        if args.restart and args.store != "sqlite":
+            raise SystemExit("--restart needs --store sqlite (the memory store forgets everything)")
+        token = args.token or uuid.uuid4().hex
+        with LocalBus(token, store=args.store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
+            report = FanOutSwarm(bus.url, token, restart=bus.restart if args.restart else None, **kwargs).run()
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

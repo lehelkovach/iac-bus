@@ -118,3 +118,33 @@ def test_retry_and_dead_letter_fields_are_in_the_protocol():
     _def_validator("QueueRedriveRequest").validate({"queue": "work", "message_ids": ["m"]})
     with pytest.raises(ValidationError):
         _def_validator("QueueRedriveRequest").validate({"message_ids": ["m"]})
+
+
+def test_fan_out_jobs_children_and_joins_are_in_the_protocol():
+    validator = _message_validator()
+    job = {"job_id": "j", "steps": [
+        {"id": "map", "queue": "w", "fan_out": {"inputs": [{"n": 1}, 2, "three"], "min_success": 2,
+                                                "max_attempts": 3, "result_max_bytes": 1024}},
+        {"id": "reduce", "depends_on": ["map"]}]}
+    validator.validate({"type": "orchestration.job", "message": {"job": job}})
+    for bad in ({"inputs": []}, {"min_success": 1}, {"inputs": [1], "min_success": -1},
+                {"inputs": [1], "result_max_bytes": 70000}, {"inputs": [1], "extra": True}):
+        bad_job = {"job_id": "j", "steps": [{"id": "map", "fan_out": bad}]}
+        with pytest.raises(ValidationError):
+            validator.validate({"type": "orchestration.job", "message": {"job": bad_job}})
+    child = {"id": "c", "ts": 1.0, "channel": "orchestration", "sender": "orchestrator", "queue": "w",
+             "type": "orchestration.child.assign", "status": "pending",
+             "message": {"job_id": "j", "step_id": "map", "step": {"id": "map"},
+                         "child": {"index": 0, "count": 3}, "input": {"n": 1}}}
+    _def_validator("Message").validate(child)
+    with pytest.raises(ValidationError):
+        _def_validator("Message").validate(dict(child, message={"job_id": "j", "step_id": "map"}))
+    join = {"total": 3, "done": 2, "failed": 1, "pending": 0, "canceled": 0, "min_success": 2,
+            "results": [1, None, 3], "failed_children": [{"index": 1, "message_id": "m", "error": "boom"}]}
+    _def_validator("Message").validate({
+        "id": "r", "ts": 1.0, "channel": "orchestration", "sender": "orchestrator", "queue": "w",
+        "type": "orchestration.step.assign", "status": "pending",
+        "message": {"job_id": "j", "step": {"id": "reduce"}, "fan_in": {"map": join}}})
+    _def_validator("FanOutJoin").validate(join)
+    _def_validator("QueueAckRequest").validate(
+        {"queue": "w", "message_id": "c", "worker": "x", "lease_id": "l", "result": {"square": 1}})
