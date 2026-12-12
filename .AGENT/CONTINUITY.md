@@ -17,8 +17,7 @@ used to drop pending work under lock-event chatter) and a full queue answers
 429. `scripts/swarm_harness.py` + `tests/test_swarm.py`: 8 agents against a
 real bus process, every item done exactly once, on both stores.
 
-**Done on branch `iac-routing1` (2026-12-12, draft PR into dev, not merged):
-directed routing.** Claims and reads honour `recipient` (handle = any run of
+**Done on dev (2026-12-12, PR #36): directed routing.** Claims and reads honour `recipient` (handle = any run of
 the agent; `handle#run` = that run) and `group` (declared in `groups` at
 `/agents/register`, fixed for the run's life); both set means both must
 match. Identity comes from the run token only: a shared-token caller claims
@@ -35,17 +34,32 @@ runner `--group`. Swarm harness: lead hands 8 items to one agent, 16 to a
 3-agent group, 1 to an empty group (re-addressed halfway); 0 misrouted,
 all exactly once, both stores. Smoke 21/21.
 
+**Done on branch `iac-longpoll1` (2026-12-12, draft PR into dev, not merged):
+claim long-poll and priority.** `wait_seconds` on `POST /bus/queues/claim`
+(capped at `BUS_WAIT_SECONDS_MAX`) blocks until an item routed to the caller
+turns up (post, nack, redrive, re-address, lease or backoff running out) or
+the wait ends (204). `claim_waiters.py` serves waiters one item each in
+arrival order (one item wakes one waiter; items for others never wake
+them); the longest waiter per queue watches the clock via the store's
+`next_due`; ending a run releases its waits. `priority` (-100..100, default
+0) orders claims, FIFO within a priority, kept through nack/expiry/dead
+letter/redrive; SQLite `priority` column + `idx_messages_claim`, old files
+backfilled. MCP `claim_work(wait_seconds)`, `assign_work(priority)`; runner
+`--wait` (polls on an old bus). Harness: idle phase + 6 urgent items; idle
+claim calls 8 (long-poll) vs 311-358 (20 ms polling) per 1 s, calls per item
+2.9-3.8 vs 5.5-6.3; 0 urgent items jumped. Fixed a harness zombie race.
+pytest 371 (286 before), smoke 23/23.
+
 **Plan of record:** [`docs/IDENTITY-AND-AUTHORITY.md`](../docs/IDENTITY-AND-AUTHORITY.md)
 (principal → agent → run, grants in Track B). ID1–ID3 shipped in 0.2.0 as
 run tokens, grants and locks with fencing.
 
 **Next rungs (proposed, in order):**
-1. Claim long-poll (`wait_seconds` on `/bus/queues/claim`) and priority
-   ordering on claims, so idle swarms stop polling and urgent work goes first.
-   (A claim long-poll should also wake when an item is re-addressed to the
-   waiter.)
-2. Fan-out/fan-in jobs over the swarm: one job split into N items with a
+1. Fan-out/fan-in jobs over the swarm: one job split into N items with a
    barrier result (orchestration jobs durable on SQLite).
+2. Claim fairness across senders or queues (a sender flooding priority 100
+   starves everyone else today), and a claim that long-polls several queues
+   at once (the runner splits its wait between queues).
 
 **Also on branches, unmerged:** `skills/openclaw/iac_bus.py` (extranet
 branch); `claude/iac-bus-benefits-z0qmp6` (forward-paged `since_id`, lost

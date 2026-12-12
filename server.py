@@ -88,10 +88,13 @@ from orchestration import (
     mark_step_skipped,
     validate_job_spec,
 )
+from claim_waiters import ClaimWaiters, Waiter
 from store import (
     BACKENDS,
     DEFAULT_DB_PATH,
     DEFAULT_DEAD_LETTER_RETENTION_SECONDS,
+    PRIORITY_MAX,
+    PRIORITY_MIN,
     STATUS_DEAD,
     STATUS_LEASED,
     STATUS_PENDING,
@@ -116,7 +119,11 @@ BUS_API_TOKEN = os.environ.get("BUS_API_TOKEN", "")
 BUS_MAX_MESSAGES = int(os.environ.get("BUS_MAX_MESSAGES", "500"))
 BUS_RETENTION_SECONDS = int(os.environ.get("BUS_RETENTION_SECONDS", "3600"))
 BUS_QUEUE_LEASE_SECONDS = int(os.environ.get("BUS_QUEUE_LEASE_SECONDS", "60"))
+# Cap on every long-poll: message reads, lock acquires and claims.
 BUS_WAIT_SECONDS_MAX = int(os.environ.get("BUS_WAIT_SECONDS_MAX", "30"))
+# A long-polling claim re-checks its queue at least this often, even when no
+# lease or retry backoff is due (a safety net; wake-ups are event-driven).
+BUS_CLAIM_WAIT_TICK_SECONDS = float(os.environ.get("BUS_CLAIM_WAIT_TICK_SECONDS", "1"))
 # Queue reliability: every delivery is an attempt; a nack or an expired lease
 # fails it. At BUS_QUEUE_MAX_ATTEMPTS (0 = no limit) the item is dead-lettered.
 # A nack retries after BUS_QUEUE_RETRY_BASE_SECONDS * 2^(attempts-1), capped
@@ -191,6 +198,10 @@ _metrics = {
     "queue_dead_lettered": 0,
     "queue_redriven": 0,
     "queue_full_refusals": 0,
+    "queue_claim_requests": 0,
+    "queue_claim_waits": 0,
+    "queue_claim_wait_timeouts": 0,
+    "queue_claim_handoffs": 0,
     "orchestration_jobs": 0,
     "orchestration_dispatches": 0,
     "locks_acquired": 0,
@@ -526,8 +537,12 @@ def _normalize_message_payload(data):
     if isinstance(queue, str):
         queue = queue.strip()
     priority = data.get("priority", 0)
-    if not isinstance(priority, int):
+    if priority is None:
+        priority = 0
+    if isinstance(priority, bool) or not isinstance(priority, int):
         errors.append("priority must be integer")
+    elif not PRIORITY_MIN <= priority <= PRIORITY_MAX:
+        errors.append(f"priority must be between {PRIORITY_MIN} and {PRIORITY_MAX}")
     headers = data.get("headers")
     if headers is not None and not isinstance(headers, dict):
         errors.append("headers must be object")
@@ -579,7 +594,7 @@ def _build_assignment_payload(job, step):
         },
         "type": "orchestration.step.assign",
         "queue": step.queue or "orchestration",
-        "priority": step.priority,
+        "priority": max(PRIORITY_MIN, min(int(step.priority or 0), PRIORITY_MAX)),
     }
 
 
@@ -696,6 +711,8 @@ def _bus_add_message(payload):
         msg["not_before"] = 0
     _store.add_message(msg)
     _bus_new_message.set()
+    if queue:
+        _claim_waiters.dispatch(queue, hint=lambda waiter: routed_to(msg, waiter.audience))
     logger.debug(
         "bus_message_added id=%s channel=%s type=%s queue=%s status=%s sender=%s",
         msg["id"],
@@ -779,6 +796,32 @@ def _claim_queue_message(queue, worker, lease_seconds, audience=None):
             message["lease_id"],
         )
     return message
+
+
+def _waiter_claim(waiter):
+    """One store claim on behalf of a long-polling caller (see claim_waiters.py)."""
+    if waiter.run_id:
+        run = _store.runs.get(waiter.run_id)
+        if not run or run.get("status") != "active":
+            return None
+    return _store.claim_queue(waiter.queue, waiter.worker, waiter.lease_seconds, time.time(),
+                              audience=waiter.audience)
+
+
+def _waiter_next_due(queue):
+    now = time.time()
+    due = _store.next_due(queue, now)
+    return None if due is None else max(due - now, 0.0)
+
+
+def _on_claim_handoff(waiter, message):
+    _metric_inc("queue_claim_handoffs")
+    logger.debug("queue_message_handed_off queue=%s message_id=%s worker=%s lease_id=%s",
+                 waiter.queue, message["id"], waiter.worker, message["lease_id"])
+
+
+_claim_waiters = ClaimWaiters(_waiter_claim, _waiter_next_due, tick_seconds=BUS_CLAIM_WAIT_TICK_SECONDS,
+                              on_handoff=_on_claim_handoff, before_dispatch=_bus_prune)
 
 
 def _ack_queue_message(queue, message_id, worker, lease_id, requeue, delay=None, reason="", count_attempt=True,
@@ -937,9 +980,31 @@ def bus_claim_queue_message():
             return jsonify({"error": "lease_seconds must be number"}), 400
         if lease_seconds <= 0:
             return jsonify({"error": "lease_seconds must be > 0"}), 400
+    wait_seconds = data.get("wait_seconds", 0)
+    if wait_seconds is None:
+        wait_seconds = 0
+    if not _is_number(wait_seconds):
+        return jsonify({"error": "wait_seconds must be number"}), 400
+    if wait_seconds < 0:
+        return jsonify({"error": "wait_seconds must be >= 0"}), 400
+    wait_seconds = float(min(wait_seconds, BUS_WAIT_SECONDS_MAX))
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
-    msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds, _audience(for_claim=True))
+    _metric_inc("queue_claim_requests")
+    audience = _audience(for_claim=True)
+    if wait_seconds > 0:
+        run = getattr(g, "run", None)
+        _bus_prune()
+        waiter = Waiter(queue.strip(), worker.strip(),
+                        float(lease_seconds) if lease_seconds is not None else float(BUS_QUEUE_LEASE_SECONDS),
+                        audience, run_id=run["run_id"] if run else "")
+        msg = _claim_waiters.wait(waiter, wait_seconds)
+        if msg is None or waiter.message is not None:  # it waited: timed out, or was handed an item
+            _metric_inc("queue_claim_waits")
+            if msg is None:
+                _metric_inc("queue_claim_wait_timeouts")
+    else:
+        msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds, audience)
     _metric_observe("claim_latency_ms", (time.time() - started) * 1000)
     if not msg:
         return ("", 204)
@@ -1025,6 +1090,8 @@ def bus_nack_queue_message():
     if error:
         return jsonify({"error": error}), 409
     _metric_inc("queue_nacks")
+    if msg.get("status") == STATUS_PENDING:
+        _claim_waiters.dispatch(queue.strip())
     _a2a_on_queue_done(msg, acked=False, requeue=msg.get("status") != STATUS_DEAD, result=None, reason=reason)
     return jsonify({"success": True, "message": msg})
 
@@ -1063,6 +1130,7 @@ def bus_redrive_dead_letters():
     if moved:
         _metric_inc("queue_redriven", len(moved))
         _bus_new_message.set()
+        _claim_waiters.dispatch(queue)
     logger.info("queue_redriven queue=%s count=%s by=%s", queue, len(moved), _actor_from_request(None) or "-")
     return jsonify({"success": True, "queue": queue, "messages": moved})
 
@@ -1119,6 +1187,7 @@ def bus_route_queue_item():
     if error:
         return jsonify({"error": error}), 409
     _bus_new_message.set()
+    _claim_waiters.dispatch(queue, hint=lambda waiter: routed_to(msg, waiter.audience))
     logger.info("queue_rerouted queue=%s message_id=%s recipient=%s group=%s by=%s", queue, message_id,
                 recipient or "-", group or "-", _actor_from_request(None) or "-")
     return jsonify({"success": True, "message": msg, "routable": _routable(msg)})
@@ -1510,6 +1579,7 @@ def agents_end_run():
     if run is None:
         return jsonify({"error": "run not found or not active"}), 404
     released = _store.locks.release_agent(run["actor"])
+    _claim_waiters.cancel_run(run_id)
     _metric_inc("runs_ended")
     if released:
         _metric_inc("locks_released", len(released))
@@ -2004,6 +2074,7 @@ def health():
         "queue_leased_count": leased,
         "queue_dead_count": _store.dead_count(),
         "queue_unroutable_count": len(_unroutable()),
+        "queue_claim_waiters": _claim_waiters.count(),
         "jobs_active": jobs_active,
         "locks_held": _store.locks.count(),
         "locks_durable": _store.locks.durable,
@@ -2036,6 +2107,10 @@ def metrics():
             "queue_dead_lettered": _metrics["queue_dead_lettered"],
             "queue_redriven": _metrics["queue_redriven"],
             "queue_full_refusals": _metrics["queue_full_refusals"],
+            "queue_claim_requests": _metrics["queue_claim_requests"],
+            "queue_claim_waits": _metrics["queue_claim_waits"],
+            "queue_claim_wait_timeouts": _metrics["queue_claim_wait_timeouts"],
+            "queue_claim_handoffs": _metrics["queue_claim_handoffs"],
             "orchestration_jobs": _metrics["orchestration_jobs"],
             "orchestration_dispatches": _metrics["orchestration_dispatches"],
             "locks_acquired": _metrics["locks_acquired"],
@@ -2065,6 +2140,7 @@ def metrics():
             "leased_messages": leased,
             "locks_held": _store.locks.count(),
             "runs_active": _store.runs.active_count(),
+            "claim_waiters": _claim_waiters.count(),
         },
         "timers": timers,
     })

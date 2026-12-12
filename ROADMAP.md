@@ -49,12 +49,18 @@ says what exists and what does not.
       hand-backs, dead letters listed and redriven
       (`/bus/queues/dead`, `/bus/queues/redrive`), announced on `queues`.
       Queued work is exempt from the message cap; full queues answer 429.
-- [ ] Priority scheduling and ordering controls. `priority` is stored but
-      claims are FIFO.
+- [x] Priority scheduling and ordering controls: `priority` (-100..100,
+      default 0) orders claims, highest first, FIFO within a priority; kept
+      through nacks, lease expiry, dead letters and redrive; both stores
+      (SQLite column + claim-order index, old files migrated). Orchestration
+      steps carry theirs. No per-queue weights or fair-share across senders.
 
 ### M3 - Push and streaming
-- [x] Long-poll for low latency: `wait_seconds` on `GET /bus/messages` and on
-      lock acquire. (Claims do not long-poll yet; no SSE.)
+- [x] Long-poll for low latency: `wait_seconds` on `GET /bus/messages`, on
+      lock acquire and on `POST /bus/queues/claim` (routing-aware, one waiter
+      woken per item in arrival order, woken by posts, nacks, lease expiry,
+      redrive and re-addressing; MCP `claim_work(wait_seconds)`, runner
+      `--wait`). No SSE.
 - [ ] WebSocket transport and client SDK helpers.
 - [ ] Backpressure and rate limits. Partial: per-queue cap with 429; no rate
       limits.
@@ -75,8 +81,10 @@ says what exists and what does not.
       dispatch over the bus, runner and bridge end to end).
 - [x] Concurrency test: `tests/test_swarm.py` runs 8 agents against a real
       bus process over HTTP on both stores (exactly-once completion,
-      redelivery, dead letters, lock contention, late-ack refusal, and items
-      handed to one agent and to a group reaching no one else).
+      redelivery, dead letters, lock contention, late-ack refusal, items
+      handed to one agent and to a group reaching no one else, idle agents
+      long-polling, and urgent items handed out before older low-priority
+      ones).
 - [ ] Load tests for retention and queue throughput beyond the swarm
       harness and `scripts/bench.py` readings.
 

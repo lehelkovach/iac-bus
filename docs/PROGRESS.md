@@ -11,10 +11,10 @@ The plan of record for identity and coordination is
 | --- | --- | --- |
 | **L0** | HTTP bus, queues, orchestration jobs, local smoke/pytest | **Done** (master) |
 | **L1** | `wait_seconds`, richer `/health` + `/metrics`, structured logs, expanded smoke | **Done** on `dev` (PR #17) |
-| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups on branch `iac-routing1` (draft PR, 2026-12-12) |
+| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups merged into `dev` (#36, 2026-12-12) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
-| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); orchestration jobs still in memory; no Postgres or event ledger |
+| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering on branch `iac-longpoll1` (draft PR, 2026-12-12); orchestration jobs still in memory; no Postgres or event ledger |
 
 KeyChain is **out of ladder scope** (not a bus dependency).
 
@@ -33,7 +33,47 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
 
-### Directed routing (2026-12-12, branch `iac-routing1`, draft PR into `dev`)
+### Long-poll claims and priority (2026-12-12, branch `iac-longpoll1`, draft PR into `dev`)
+
+- `wait_seconds` on `POST /bus/queues/claim` (capped at
+  `BUS_WAIT_SECONDS_MAX`): with nothing claimable for the caller it blocks
+  until an item routed to it is posted, nacked back, redriven or re-addressed
+  to it, or a lease or backoff runs out; `204` at the end of the wait.
+  Waiters are served one item each in arrival order (`claim_waiters.py`): one
+  item wakes one waiter. Ending a run releases its waits. Counters
+  `queue_claim_requests|waits|wait_timeouts|handoffs`, `/health`
+  `queue_claim_waiters`. MCP `claim_work(wait_seconds)`; runner `--wait`
+  (falls back to `--poll` against a bus that answers at once).
+- `priority` (-100..100, default 0, `400` outside): claims take the highest
+  first, FIFO within a priority, on both stores; kept through nack, lease
+  expiry, dead letter and redrive. SQLite `priority` column + index
+  `idx_messages_claim (queue, status, priority DESC, seq)`, old files
+  backfilled from the body. MCP `assign_work(priority)`; orchestration step
+  priority clamped onto the item.
+- Swarm harness: agents long-poll (`--wait`, default 2 s); an idle phase
+  (agents up 1 s before any work) and 6 urgent items posted halfway. Default
+  run (8 agents, 147 good + 4 poison items), two runs per cell:
+
+  | store | mode | claim calls | per item | empty | during 1 s idle |
+  | --- | --- | --- | --- | --- | --- |
+  | memory | poll (20 ms) | 828–940 | 5.5–6.3 | 359–430 | 311–358 |
+  | memory | long-poll | 543–578 | 3.6–3.8 | 6 | 8 |
+  | sqlite | poll (20 ms) | 884–896 | 5.9 | 377–396 | 325–343 |
+  | sqlite | long-poll | 440–455 | 2.9–3.0 | 6 | 8 |
+
+  Most remaining calls are real deliveries (lock-conflict hand-backs). Urgent
+  items jumped by a waiting low-priority item: 0 in every run; a mutation
+  that makes claims FIFO again fails the harness (55 and 36 jumps). Time to
+  finish the work is unchanged (about 5–6 s); a long-polling run ends up to
+  one wait later because agents finish their last wait.
+- Harness fix: a zombie whose claim was not the item's first delivery acked
+  at once (its "someone else has it" check counted earlier deliveries); it
+  now waits for a delivery after its own. Seen 3 times in 12 polling runs
+  with the idle phase.
+- Gates: `pytest -q` 371 passed (286 before); `scripts/bus_smoke.sh` 23/23
+  locally on both stores (new: claim long-poll, priority order).
+
+### Directed routing (2026-12-12, PR #36, merged into `dev`)
 
 - Claims and reads honour `recipient` / `group`. `recipient` is a handle
   (any run of that agent) or one run's actor; groups are declared in

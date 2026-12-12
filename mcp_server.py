@@ -736,14 +736,14 @@ class BusTools:
         except (BusError, ValueError):
             pass
 
-    def claim_work(self, queue: str, lease_seconds: int = 300) -> Dict[str, Any]:
-        status, data = self.client.request(
-            "POST",
-            "/bus/queues/claim",
-            {"queue": queue, "worker": self.agent_id, "lease_seconds": lease_seconds},
-        )
+    def claim_work(self, queue: str, lease_seconds: int = 300, wait_seconds: int = 0) -> Dict[str, Any]:
+        wait = _clamp_wait(wait_seconds)
+        body: Dict[str, Any] = {"queue": queue, "worker": self.agent_id, "lease_seconds": lease_seconds}
+        if wait:
+            body["wait_seconds"] = wait
+        status, data = self.client.request("POST", "/bus/queues/claim", body, wait_seconds=wait)
         if status == 204:
-            return {"claimed": False, "queue": queue}
+            return {"claimed": False, "queue": queue, **({"waited_seconds": wait} if wait else {})}
         if status != 200:
             raise BusError(f"claim failed ({status}): {data}")
         msg = data["message"]
@@ -828,6 +828,7 @@ class BusTools:
         group: str = "",
         data: Optional[Dict[str, Any]] = None,
         max_attempts: int = 0,
+        priority: int = 0,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {
             "channel": "work",
@@ -842,6 +843,8 @@ class BusTools:
             body["group"] = group
         if max_attempts:
             body["max_attempts"] = max_attempts
+        if priority:
+            body["priority"] = priority
         status, reply = self.client.request("POST", "/bus/messages", body)
         if status != 201:
             raise BusError(f"assign_work failed ({status}): {reply}")
@@ -1088,13 +1091,16 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     ),
     "claim_work": (
         "Take the next work item from a bus queue under a lease. You only get items addressed to nobody, "
-        "to you, or to a group you belong to; addressed_to says which. Call ack_work when it is done or "
-        "nack_work to hand it back. Acquire locks on the files the work touches before editing them."
+        "to you, or to a group you belong to; addressed_to says which; urgent (higher-priority) items come "
+        "first. With wait_seconds (max 30) it waits for an item instead of returning claimed=false at once: "
+        "use it rather than calling claim_work in a loop. Call ack_work when it is done or nack_work to hand "
+        "it back. Acquire locks on the files the work touches before editing them."
     ),
     "assign_work": (
         "Put a work item on a bus queue for other agents: task is the instruction, data optional details. "
         "Set recipient to an agent's handle (or one session's full id) or group to a group name to hand it "
-        "to that agent or group only; leave both empty for anyone. routable=false means no such agent is "
+        "to that agent or group only; leave both empty for anyone. priority (-100 to 100, default 0) puts "
+        "urgent work ahead of older, lower-priority items. routable=false means no such agent is "
         "connected yet: the item waits for one and is not lost."
     ),
     "renew_work": (

@@ -4,6 +4,7 @@ import importlib
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -142,3 +143,51 @@ def test_runner_serves_its_groups(bus):
     assert run["groups"] == ["reviewers"]
     assert member.process_once() == 1
     assert agent_runner.parse_groups("reviewers, docs ,") == ["reviewers", "docs"]
+
+
+class _CountingSession(requests.Session):
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+        self.claims = []
+
+    def request(self, method, url, *args, **kwargs):
+        if url.endswith("/bus/queues/claim"):
+            self.claims.append(dict(kwargs.get("json") or {}))
+        return super().request(method, url, *args, **kwargs)
+
+
+def test_an_idle_runner_long_polls_instead_of_polling(bus):
+    session = _CountingSession()
+    runner = agent_runner.Runner(bus["url"], "shared-secret", ["repo-tasks"], bus["workdir"], repo="demo",
+                                 agent_cmd=FAKE, session=session, poll=0.05, wait=10).start()
+    worker = threading.Thread(target=runner.run_forever, kwargs={"max_items": 1}, daemon=True)
+    worker.start()
+    time.sleep(1.0)  # idle: polling every 0.05 s would be ~20 claims by now
+    _enqueue(bus)
+    worker.join(15)
+    assert not worker.is_alive()
+    assert runner.history[0]["outcome"] == "completed"
+    waits = [c.get("wait_seconds") for c in session.claims]
+    assert len(session.claims) <= 3, waits
+    assert any(w == 10 for w in waits)
+    runner.stop()
+
+
+def test_the_runner_falls_back_to_polling_on_a_bus_that_cannot_wait(monkeypatch, tmp_path):
+    runner = agent_runner.Runner("http://bus.test", "t", ["q1", "q2"], tmp_path, poll=0.5, wait=20)
+
+    class OldBus:
+        calls = []
+
+        def post(self, path, body):
+            self.calls.append(body)
+            return 204, None  # answers at once: it ignores wait_seconds
+
+    runner.bus = OldBus()
+    slept = []
+    monkeypatch.setattr(agent_runner.time, "sleep", lambda s: slept.append(s))
+    assert runner.wait_for_work() == 0
+    assert [c["queue"] for c in OldBus.calls] == ["q1", "q2"]
+    assert all(c["wait_seconds"] == 10 for c in OldBus.calls)  # the wait is split across the queues
+    assert slept == [0.5]
