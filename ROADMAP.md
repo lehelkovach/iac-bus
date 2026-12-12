@@ -26,10 +26,15 @@ says what exists and what does not.
 - [ ] Roles and hierarchy (supervisor/subordinate). Partial: `role` is a
       label on the run; approvals go through `request_decision`; no
       hierarchy is enforced.
-- [ ] Directed routing (recipient, group) and ACL rules. Partial: per-run
-      grants (deny-by-default allowlists of queues, channels, lock paths,
-      skills) are the ACL; `recipient` and `group` are stored on messages
-      but polling does not filter or route by them.
+- [x] Directed routing (recipient, group): claims and reads honour
+      `recipient` (an agent's handle, or one run's actor) and `group`
+      (declared at registration, fixed per run); identity comes from the run
+      token only, so shared-token callers claim unaddressed work only. Items
+      with no live member stay queued, listed by `/bus/queues/unroutable`,
+      counted on `/health`, and can be re-addressed (`/bus/queues/route`).
+      Both stores (old SQLite files migrated); MCP `assign_work` and
+      `BUS_AGENT_GROUPS`; A2A `metadata.recipient/group`; runner `--group`.
+      ACL rules beyond per-run grants are not started.
 - [ ] Conversation threads and correlation IDs. Partial: `conversation_id`
       and `reply_to` are carried; no query by thread.
 
@@ -70,7 +75,8 @@ says what exists and what does not.
       dispatch over the bus, runner and bridge end to end).
 - [x] Concurrency test: `tests/test_swarm.py` runs 8 agents against a real
       bus process over HTTP on both stores (exactly-once completion,
-      redelivery, dead letters, lock contention, late-ack refusal).
+      redelivery, dead letters, lock contention, late-ack refusal, and items
+      handed to one agent and to a group reaching no one else).
 - [ ] Load tests for retention and queue throughput beyond the swarm
       harness and `scripts/bench.py` readings.
 

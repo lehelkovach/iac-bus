@@ -699,3 +699,78 @@ def test_renew_work_uses_tracked_lease():
     assert s.calls[1]["json"] == {"queue": "work", "message_id": "M1", "worker": "agent-a#abc123", "lease_id": "L",
                                   "lease_seconds": 600}
     assert tools.renew_work("M1")["ok"] is False
+
+
+# ------------------------------------------------------- directed routing
+
+
+def test_config_reads_agent_groups(tmp_path):
+    cfg = m.Config.from_env({"BUS_REPO": "x", "BUS_REPO_ROOT": str(tmp_path),
+                             "BUS_AGENT_GROUPS": "reviewers, docs,,"}, cwd=tmp_path)
+    assert cfg.groups == ("reviewers", "docs")
+    assert m.Config.from_env({"BUS_REPO": "x", "BUS_REPO_ROOT": str(tmp_path)}, cwd=tmp_path).groups == ()
+
+
+def test_start_run_declares_groups():
+    s = FakeSession()
+    s.reply("POST", "/agents/register", 201, _register_reply())
+    tools = _tools(s, agent_id="agent-a#zzzzzz", groups=("reviewers",))
+    tools.start_run()
+    assert s.calls[0]["json"]["groups"] == ["reviewers"]
+    s2 = FakeSession()
+    s2.reply("POST", "/agents/register", 201, _register_reply())
+    _tools(s2, agent_id="agent-a#zzzzzz").start_run()
+    assert "groups" not in s2.calls[0]["json"]
+
+
+def test_assign_work_posts_an_addressed_queue_item():
+    s = FakeSession()
+    s.reply("POST", "/bus/messages", 201, {"success": True, "routable": False,
+                                           "message": {"id": "w1", "sender": "agent-a#abc123", "queue": "work"}})
+    tools = _tools(s)
+    out = tools.assign_work("work", "Review src/app.py", group="reviewers", data={"pr": 7}, max_attempts=3)
+    sent = s.calls[0]["json"]
+    assert sent["queue"] == "work" and sent["group"] == "reviewers" and "recipient" not in sent
+    assert sent["message"] == {"instructions": "Review src/app.py", "data": {"pr": 7}}
+    assert sent["max_attempts"] == 3
+    assert out["message_id"] == "w1" and out["routable"] is False and "No live agent" in out["next"]
+
+
+def test_claim_work_reports_how_the_item_was_addressed():
+    s = FakeSession()
+    s.reply("POST", "/bus/queues/claim", 200, {"message": {"id": "w1", "lease_id": "L", "queue": "work",
+                                                           "message": "x", "group": "reviewers"}})
+    out = _tools(s).claim_work("work")
+    assert out["addressed_to"] == {"group": "reviewers"}
+
+
+def test_post_message_and_read_carry_group():
+    s = FakeSession()
+    s.reply("POST", "/bus/messages", 201, {"success": True, "message": {"id": "m1", "sender": "agent-a#abc123"}})
+    s.reply("GET", "/bus/messages", 200, {"messages": [{"id": "m1", "sender": "x", "message": "hi", "group": "g"}]})
+    tools = _tools(s)
+    tools.post_message("ops", "hello", group="g")
+    assert s.calls[0]["json"]["group"] == "g"
+    assert tools.read_messages("ops")["messages"][0]["group"] == "g"
+
+
+def test_directed_work_through_the_tools(secured_bus):
+    def adapter(handle, groups=()):
+        cfg = _config(agent_id=f"{handle}#local1", api_token="s3cret", groups=tuple(groups))
+        tools = m.BusTools(m.BusClient(cfg, session=FlaskSession(secured_bus)), cfg)
+        assert tools.start_run() == "run token (registered at startup)"
+        return tools
+
+    lead = adapter("lead")
+    rev = adapter("rev", groups=["reviewers"])
+    bob = adapter("bob")
+    outsider = adapter("outsider")
+    for_group = lead.assign_work("work", "review it", group="reviewers")
+    for_bob = lead.assign_work("work", "fix it", recipient="bob")
+    assert for_group["routable"] is True and for_bob["routable"] is True
+    assert outsider.claim_work("work")["claimed"] is False
+    got = rev.claim_work("work")
+    assert got["message_id"] == for_group["message_id"] and got["addressed_to"] == {"group": "reviewers"}
+    assert rev.claim_work("work")["claimed"] is False  # bob's item is not the reviewer's
+    assert bob.claim_work("work")["message_id"] == for_bob["message_id"]
+    assert lead.assign_work("work", "nobody", recipient="ghost")["routable"] is False

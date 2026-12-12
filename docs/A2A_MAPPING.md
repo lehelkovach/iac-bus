@@ -214,7 +214,13 @@ Details that the design left open:
 - **Selecting a skill** uses `metadata.skill` on the request or message
   (default `enqueue-work`), with `metadata.queue` and `metadata.lockPaths`.
   A restricted agent with no explicit queue uses the first non-wildcard queue
-  in its grants.
+  in its grants. `metadata.recipient` and `metadata.group` address the work
+  (directed routing): only that bus agent, or a run registered in that group,
+  can claim it; with `run-job` they route the job's step.
+- **Directed routing and the bridge.** The bridge claims each registered
+  agent's `outbound_queue` with its own run, so items on an outbound queue
+  should stay unaddressed (the queue already names the agent); an item there
+  addressed to someone else waits as unroutable.
 - **Results** come from the worker: `ack` takes an optional `result` and
   `nack` an optional `reason`, and an orchestration `step.status` message may
   carry `result` or `reason`. The MCP adapter's `ack_work` and `nack_work`

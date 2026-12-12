@@ -1,7 +1,7 @@
 # Continuity (iac-bus)
 
 **What iac-bus is today (0.2.0 on master, 0.3.0-dev on dev):** IPC for agents
-on one project. One Python process with an HTTP API, an MCP adapter (14
+on one project. One Python process with an HTTP API, an MCP adapter (15
 tools) and an A2A 1.0 endpoint. It keeps parallel agents in sync and out of
 each other's way with path locks (fencing tokens, pre-commit hook), work
 queues with leases, per-run identity (run tokens, grants), human approvals
@@ -17,16 +17,34 @@ used to drop pending work under lock-event chatter) and a full queue answers
 429. `scripts/swarm_harness.py` + `tests/test_swarm.py`: 8 agents against a
 real bus process, every item done exactly once, on both stores.
 
+**Done on branch `iac-routing1` (2026-12-12, draft PR into dev, not merged):
+directed routing.** Claims and reads honour `recipient` (handle = any run of
+the agent; `handle#run` = that run) and `group` (declared in `groups` at
+`/agents/register`, fixed for the run's life); both set means both must
+match. Identity comes from the run token only: a shared-token caller claims
+unaddressed work only and reads everything (operator view). Addressed items
+with no live member (active run that matches and may claim the queue) stay
+queued: `routable:false` on the post, `GET /bus/queues/unroutable`,
+`/health` `queue_unroutable_count`; `POST /bus/queues/route` (sender or
+operator) re-addresses pending items. No TTL dead-lettering for unroutable
+work (an agent can come back; the sender's own `ttl_seconds` still applies).
+SQLite gets `recipient`/`route_group`/`sender` columns, backfilled from the
+JSON body on old files. MCP: `assign_work` tool, `BUS_AGENT_GROUPS`; A2A
+`metadata.recipient/group`; orchestration step `metadata.recipient/group`;
+runner `--group`. Swarm harness: lead hands 8 items to one agent, 16 to a
+3-agent group, 1 to an empty group (re-addressed halfway); 0 misrouted,
+all exactly once, both stores. Smoke 21/21.
+
 **Plan of record:** [`docs/IDENTITY-AND-AUTHORITY.md`](../docs/IDENTITY-AND-AUTHORITY.md)
 (principal → agent → run, grants in Track B). ID1–ID3 shipped in 0.2.0 as
 run tokens, grants and locks with fencing.
 
 **Next rungs (proposed, in order):**
-1. Directed routing: `recipient`/`group` filters on reads and claims, so a
-   lead can hand work to one agent or a group (presence from runs).
-2. Claim long-poll (`wait_seconds` on `/bus/queues/claim`) and priority
+1. Claim long-poll (`wait_seconds` on `/bus/queues/claim`) and priority
    ordering on claims, so idle swarms stop polling and urgent work goes first.
-3. Fan-out/fan-in jobs over the swarm: one job split into N items with a
+   (A claim long-poll should also wake when an item is re-addressed to the
+   waiter.)
+2. Fan-out/fan-in jobs over the swarm: one job split into N items with a
    barrier result (orchestration jobs durable on SQLite).
 
 **Also on branches, unmerged:** `skills/openclaw/iac_bus.py` (extranet

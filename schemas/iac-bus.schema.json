@@ -54,10 +54,12 @@
           "type": "string"
         },
         "recipient": {
-          "type": "string"
+          "type": "string",
+          "description": "Directed routing: an agent's handle (any run of it) or one run's actor ('handle#abc123'). Only that agent claims the item or reads the message (plus its sender and shared-token callers). Blank means unaddressed."
         },
         "group": {
-          "type": "string"
+          "type": "string",
+          "description": "Directed routing: a group name. Only runs registered with this group claim the item or read the message. With recipient set too, both must match."
         },
         "queue": {
           "type": "string"
@@ -195,10 +197,12 @@
           "type": "string"
         },
         "recipient": {
-          "type": "string"
+          "type": "string",
+          "description": "Directed routing: an agent's handle (any run of it) or one run's actor ('handle#abc123'). Only that agent claims the item or reads the message (plus its sender and shared-token callers). Blank means unaddressed."
         },
         "group": {
-          "type": "string"
+          "type": "string",
+          "description": "Directed routing: a group name. Only runs registered with this group claim the item or read the message. With recipient set too, both must match."
         },
         "queue": {
           "type": "string"
@@ -910,6 +914,15 @@
         },
         "grants": {
           "$ref": "#/$defs/Grants"
+        },
+        "groups": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:@/+-]{1,128}$"
+          },
+          "description": "Routing groups this run belongs to, fixed for its life. Items and messages addressed to one of them reach it."
         }
       }
     },
@@ -983,6 +996,13 @@
               "type": "null"
             }
           ]
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Routing groups declared at registration."
         }
       },
       "not": {
@@ -1255,6 +1275,68 @@
         }
       },
       "additionalProperties": false
+    },
+    "QueueRouteRequest": {
+      "type": "object",
+      "description": "POST /bus/queues/route: re-address a pending item (only its sender or a shared-token caller). Absent or blank fields clear; both blank makes it claimable by anyone.",
+      "required": [
+        "queue",
+        "message_id"
+      ],
+      "properties": {
+        "queue": {
+          "type": "string"
+        },
+        "message_id": {
+          "type": "string"
+        },
+        "recipient": {
+          "type": "string",
+          "description": "Directed routing: an agent's handle (any run of it) or one run's actor ('handle#abc123'). Only that agent claims the item or reads the message (plus its sender and shared-token callers). Blank means unaddressed."
+        },
+        "group": {
+          "type": "string",
+          "description": "Directed routing: a group name. Only runs registered with this group claim the item or read the message. With recipient set too, both must match."
+        }
+      },
+      "additionalProperties": false
+    },
+    "UnroutableList": {
+      "type": "object",
+      "description": "GET /bus/queues/unroutable[?queue=]: pending items addressed to an agent or group with no live run that may claim them. They stay queued; nothing drops them but the sender's own ttl_seconds.",
+      "required": [
+        "messages",
+        "count"
+      ],
+      "properties": {
+        "queue": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "count": {
+          "type": "integer"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "unroutable_reason"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "unroutable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

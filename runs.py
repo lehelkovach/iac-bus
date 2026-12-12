@@ -21,6 +21,9 @@ Rules:
 * The table works in memory; with the SQLite store it is written through a
   journal and reloaded on startup, so run tokens survive a restart.
 
+A run also carries ``groups`` (directed routing): declared by whoever
+registers it, never by the run itself.
+
 Not here yet (Track B in docs/IDENTITY-AND-AUTHORITY.md): principals, grants,
 child runs minted by runs, signatures.
 """
@@ -97,6 +100,7 @@ class MemoryRunTable:
         medium: str = "",
         session_id: str = "",
         grants: Optional[Dict[str, List[str]]] = None,
+        groups: Optional[List[str]] = None,
     ) -> tuple[Dict[str, Any], str]:
         """Create a run. Returns ``(public record, run_token)``; the token is shown once.
 
@@ -104,6 +108,10 @@ class MemoryRunTable:
         patterns under ``skills``, ``queues``, ``channels`` and repo-relative
         ``lock_paths``. ``None`` means an unrestricted run, as before grants
         existed. Registered A2A agents always get grants.
+
+        ``groups`` are the routing groups this run belongs to: queue items and
+        messages addressed to one of them reach it. They are fixed for the
+        run's life (only the registrar declares them).
         """
         now = self._clock()
         run_id = uuid.uuid4().hex
@@ -123,6 +131,7 @@ class MemoryRunTable:
             "ttl_seconds": ttl_seconds,
             "ended_at": None,
             "grants": grants,
+            "groups": list(groups or []),
             "token_hash": hash_token(token),
         }
         with self._mutex:

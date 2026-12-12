@@ -37,6 +37,52 @@ def test_eight_agents_do_every_item_exactly_once(store):
     assert report["agents_that_did_work"] >= 5  # the work spread across the well-behaved agents
 
 
+@pytest.mark.parametrize("store", ["memory", "sqlite"])
+def test_a_lead_hands_items_to_one_agent_and_to_a_group(store):
+    """Directed routing under load: 8 items for one agent, 16 for a 3-agent
+    group, and 1 for a group nobody is in, mixed into 60 unaddressed items
+    (crasher, zombie and poison items included). No other agent may ever be
+    handed a routed item; the unroutable item waits, listed, until the lead
+    re-addresses it; every item is done exactly once."""
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store=store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
+        report = harness.Swarm(bus.url, token, agents=8, items=60, paths=3, poison=2, crashers=1, zombies=1,
+                               direct=8, grouped=16, group_size=3, unroutable=1, work_seconds=0.02,
+                               lease_seconds=1.5, max_attempts=3, timeout=60).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["good_items"] == 58 + 8 + 16 + 1
+    assert report["done_exactly_once"] == report["good_items"]
+    assert report["direct_items"] == 8 and report["group_items"] == 16
+    assert report["misrouted_deliveries"] == 0
+    assert report["unroutable_listed"] == 1 and report["rerouted"] == 1
+    assert report["direct_done_by"] == ["swarm.agent.7"]
+    assert set(report["group_done_by"]) <= {"swarm.agent.4", "swarm.agent.5", "swarm.agent.6"}
+    assert report["dead_lettered"] == 2
+
+
+def test_the_harness_catches_misrouting():
+    swarm = harness.Swarm("http://unused", "t", agents=6, items=1, paths=1, poison=0, crashers=0, zombies=0,
+                          direct=1, grouped=1, group_size=2, unroutable=1)
+    swarm.good = {"d", "g", "u"}
+    swarm.effects = {"d": ["x"], "g": ["y"], "u": ["y"]}
+    swarm.acks = {"d": ["x"], "g": ["y"], "u": ["y"]}
+    swarm.deliveries = {"d": ["x"], "g": ["y"], "u": ["z", "y"]}
+    swarm.allowed = {"d": {"t"}, "g": {"m1", "m2"}, "u": {"m1", "m2"}}
+    swarm.routes = {"d": "recipient", "g": "group", "u": "unroutable"}
+    swarm.routable_flags = {"d": True, "g": True, "u": True}
+    swarm.unroutable_listed = set()
+    swarm.unroutable_items = {"u"}
+    swarm.rerouted = {"u"}
+    swarm.pre_reroute_deliveries = {"u": 1}
+    report = swarm.report(True, set(), {"queue_pending_count": 0, "queue_leased_count": 0}, 1.0)
+    failures = " | ".join(report["failures"])
+    assert "addressed to recipient was delivered to x" in failures
+    assert "addressed to group was delivered to y" in failures
+    assert "delivered before it was re-addressed" in failures
+    assert "unroutable listing" in failures and "routable" in failures
+
+
 def test_the_harness_catches_double_work():
     """A harness that cannot fail proves nothing: feed it a duplicated effect."""
     swarm = harness.Swarm("http://unused", "t", agents=3, items=2, paths=1, poison=0, crashers=1, zombies=1)

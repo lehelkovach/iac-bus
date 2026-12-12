@@ -96,7 +96,9 @@ from store import (
     STATUS_LEASED,
     STATUS_PENDING,
     STATUS_PUBLISHED,
+    Audience,
     create_store,
+    routed_to,
 )
 
 app = Flask(__name__)
@@ -142,6 +144,11 @@ BUS_A2A_NAME = os.environ.get("BUS_A2A_NAME", "iac-bus").strip() or "iac-bus"
 BUS_A2A_ORG = os.environ.get("BUS_A2A_ORG", "").strip()
 BUS_A2A_ALLOW_HOSTS = [h for h in os.environ.get("BUS_A2A_ALLOW_HOSTS", "").split(",") if h.strip()]
 GRANT_KEYS = ("skills", "queues", "channels", "lock_paths")
+# Directed routing: a run may belong to at most this many groups.
+MAX_GROUPS_PER_RUN = 32
+# A recipient is an agent's handle, or one run's actor ("handle#abc123").
+_RECIPIENT_RE = re.compile(r"^[A-Za-z0-9._:@/+-]{1,128}(#[A-Za-z0-9]{1,32})?$")
+_GROUP_RE = re.compile(r"^[A-Za-z0-9._:@/+-]{1,128}$")
 LOCK_EVENTS_CHANNEL = "locks"
 LOCK_REASON_MAX_CHARS = 500
 BUS_VERSION = os.environ.get("BUS_VERSION") or get_version()
@@ -317,6 +324,103 @@ def _forbidden(what, value):
     return jsonify({"error": "forbidden", "reason": f"this run's grants do not allow {what} {value!r}"}), 403
 
 
+# ---------------------------------------------------------------------------
+# Directed routing: recipient / group on messages and queue items
+# ---------------------------------------------------------------------------
+
+
+def _audience(for_claim):
+    """Who the caller is for routing, from its run token only.
+
+    A run is its actor, its handle and the groups it was registered with. A
+    shared-token (or open-bus) caller names itself, so it is nobody in
+    particular: it may claim unaddressed work only (``Audience()``), and it
+    reads everything (``None``: the operator's view; the shared token can
+    mint a run with any handle anyway).
+    """
+    run = getattr(g, "run", None)
+    if run:
+        return Audience(actor=run["actor"], handle=run["handle"], groups=tuple(run.get("groups") or ()))
+    return Audience() if for_claim else None
+
+
+def _normalize_route(data, errors):
+    """``recipient`` and ``group`` from a request body: stripped, blank -> None."""
+    route = {}
+    for key, pattern, what in (("recipient", _RECIPIENT_RE, "an agent handle or a run actor (handle#run)"),
+                               ("group", _GROUP_RE, "a group name of letters, digits and ._:@/+-")):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{key} must be string")
+            value = None
+        value = (value or "").strip() or None
+        if value is not None and not pattern.match(value):
+            errors.append(f"{key} must be {what}")
+        route[key] = value
+    return route["recipient"], route["group"]
+
+
+def _normalize_groups(raw, errors):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        errors.append("groups must be a list of strings")
+        return []
+    if len(raw) > MAX_GROUPS_PER_RUN:
+        errors.append(f"groups: at most {MAX_GROUPS_PER_RUN}")
+    groups = []
+    for value in raw:
+        value = value.strip()
+        if not _GROUP_RE.match(value):
+            errors.append(f"groups: {value!r} must be 1-128 chars of letters, digits and ._:@/+- (no '#')")
+        elif value not in groups:
+            groups.append(value)
+    return groups
+
+
+def _run_may_claim(run, queue):
+    grants = run.get("grants")
+    if grants is None:
+        return True
+    return any(fnmatch.fnmatchcase(queue, pattern) for pattern in grants.get("queues") or [])
+
+
+def _live_audiences(queue, runs=None):
+    """Active runs that could claim from ``queue`` right now."""
+    runs = _store.runs.list(active_only=True) if runs is None else runs
+    return [Audience(actor=r["actor"], handle=r["handle"], groups=tuple(r.get("groups") or ()))
+            for r in runs if _run_may_claim(r, queue)]
+
+
+def _routable(message, runs=None):
+    """An unaddressed item is always routable; an addressed one needs a live member."""
+    if not (message.get("recipient") or message.get("group")):
+        return True
+    return any(routed_to(message, a) for a in _live_audiences(message.get("queue") or "", runs))
+
+
+def _unroutable_reason(message):
+    recipient, group = message.get("recipient"), message.get("group")
+    who = f"agent {recipient!r}" if recipient and "#" not in recipient else f"run {recipient!r}" if recipient else ""
+    if who and group:
+        return f"no live {who} in group {group!r} may claim from {message.get('queue')!r}"
+    if who:
+        return f"no live {who} may claim from {message.get('queue')!r}"
+    return f"no live run in group {group!r} may claim from {message.get('queue')!r}"
+
+
+def _unroutable(queue=None, limit=None):
+    """Pending addressed items that no live run can claim (oldest first)."""
+    runs = _store.runs.list(active_only=True)
+    found = []
+    for message in _store.list_addressed(queue):
+        if not _routable(message, runs):
+            found.append(dict(message, unroutable_reason=_unroutable_reason(message)))
+            if limit is not None and len(found) >= limit:
+                break
+    return found
+
+
 def _normalize_grants(raw, errors):
     """Validate a grants object: lists of fnmatch patterns per kind, deny by default."""
     if raw is None:
@@ -413,12 +517,7 @@ def _normalize_message_payload(data):
     reply_to = data.get("reply_to")
     if reply_to is not None and not isinstance(reply_to, str):
         errors.append("reply_to must be string")
-    recipient = data.get("recipient")
-    if recipient is not None and not isinstance(recipient, str):
-        errors.append("recipient must be string")
-    group = data.get("group")
-    if group is not None and not isinstance(group, str):
-        errors.append("group must be string")
+    recipient, group = _normalize_route(data, errors)
     queue = data.get("queue", "")
     if queue is None:
         queue = ""
@@ -464,7 +563,13 @@ def _normalize_message_payload(data):
 
 
 def _build_assignment_payload(job, step):
+    """A ready step as a queue item. ``metadata.recipient`` / ``metadata.group``
+    on the step address the item (directed routing)."""
+    meta = step.metadata if isinstance(step.metadata, dict) else {}
+    route = {key: meta[key].strip() for key in ("recipient", "group")
+             if isinstance(meta.get(key), str) and meta[key].strip()}
     return {
+        **route,
         "protocol": "iac-bus/1.1",
         "channel": "orchestration",
         "sender": "orchestrator",
@@ -650,20 +755,20 @@ def _on_queue_event(kind, message):
 _store.on_queue_event = _on_queue_event
 
 
-def _filter_messages(channel, since_id, limit, include_queue):
+def _filter_messages(channel, since_id, limit, include_queue, audience=None):
     # Expire stale locks first so readers of the `locks` channel see
     # lock.expired events without anyone touching the lock endpoints.
     _store.locks.sweep()
     _bus_prune()
-    return _store.list_messages(channel, since_id, include_queue, limit)
+    return _store.list_messages(channel, since_id, include_queue, limit, audience=audience)
 
 
-def _claim_queue_message(queue, worker, lease_seconds):
+def _claim_queue_message(queue, worker, lease_seconds, audience=None):
     now = time.time()
     _bus_prune(now)
     if lease_seconds is None:
         lease_seconds = BUS_QUEUE_LEASE_SECONDS
-    message = _store.claim_queue(queue, worker, lease_seconds, now)
+    message = _store.claim_queue(queue, worker, lease_seconds, now, audience=audience)
     if message is not None:
         logger.debug(
             "queue_message_claimed queue=%s message_id=%s worker=%s lease_seconds=%s lease_id=%s",
@@ -757,7 +862,12 @@ def bus_post_message():
             _a2a_on_step_status(orch_action, payload.get("message") or {})
     _a2a_on_message(payload)
     _metric_observe("post_latency_ms", (time.time() - started) * 1000)
-    return jsonify({"success": True, "message": msg}), 201
+    reply = {"success": True, "message": msg}
+    if msg.get("queue"):
+        # False: addressed to an agent or group with no live member. The item
+        # stays queued (GET /bus/queues/unroutable lists it) until one appears.
+        reply["routable"] = _routable(msg)
+    return jsonify(reply), 201
 
 
 @app.route("/bus/messages", methods=["GET"])
@@ -781,9 +891,10 @@ def bus_get_messages():
     if limit > 200:
         limit = 200
 
+    audience = _audience(for_claim=False)
     deadline = time.time() + wait_seconds if wait_seconds > 0 else None
     while True:
-        msgs = _filter_messages(channel, since_id, limit, include_queue)
+        msgs = _filter_messages(channel, since_id, limit, include_queue, audience)
         if msgs or deadline is None:
             break
         remaining = deadline - time.time()
@@ -791,7 +902,7 @@ def bus_get_messages():
             break
         _bus_new_message.clear()
         # Re-check after clear to avoid missing a notify that raced with clear.
-        msgs = _filter_messages(channel, since_id, limit, include_queue)
+        msgs = _filter_messages(channel, since_id, limit, include_queue, audience)
         if msgs:
             break
         _bus_new_message.wait(timeout=min(remaining, 0.25))
@@ -828,7 +939,7 @@ def bus_claim_queue_message():
             return jsonify({"error": "lease_seconds must be > 0"}), 400
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
-    msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds)
+    msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds, _audience(for_claim=True))
     _metric_observe("claim_latency_ms", (time.time() - started) * 1000)
     if not msg:
         return ("", 204)
@@ -954,6 +1065,63 @@ def bus_redrive_dead_letters():
         _bus_new_message.set()
     logger.info("queue_redriven queue=%s count=%s by=%s", queue, len(moved), _actor_from_request(None) or "-")
     return jsonify({"success": True, "queue": queue, "messages": moved})
+
+
+@app.route("/bus/queues/unroutable", methods=["GET"])
+def bus_list_unroutable():
+    """Pending items addressed to an agent or group with no live run that may
+    claim them. They are kept, not dropped or dead-lettered: an agent can come
+    back (a restarted adapter registers again), and /bus/queues/route can
+    re-address them. Without ``queue`` it covers every queue (unrestricted
+    callers only)."""
+    queue = (request.args.get("queue") or "").strip() or None
+    if queue is None and _run_grants() is not None:
+        return _forbidden("listing", "(all queues)")
+    if queue is not None and not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    try:
+        limit = max(1, min(int(request.args.get("limit", "100")), 1000))
+    except ValueError:
+        return jsonify({"error": "limit must be integer"}), 400
+    _bus_prune()
+    found = _unroutable(queue)
+    return jsonify({"queue": queue, "messages": found[:limit], "count": len(found)})
+
+
+@app.route("/bus/queues/route", methods=["POST"])
+def bus_route_queue_item():
+    """Re-address a pending item: set ``recipient`` and ``group`` (absent or
+    blank clears one; both blank makes it claimable by anyone). Only its
+    sender (by run token) or the operator (shared token) may do this."""
+    data = request.get_json(silent=True) or {}
+    queue = data.get("queue", "")
+    message_id = data.get("message_id", "")
+    if not isinstance(queue, str) or not queue.strip():
+        return jsonify({"error": "queue required"}), 400
+    if not isinstance(message_id, str) or not message_id.strip():
+        return jsonify({"error": "message_id required"}), 400
+    errors = []
+    recipient, group = _normalize_route(data, errors)
+    if errors:
+        return jsonify({"error": "invalid route", "details": errors}), 400
+    queue, message_id = queue.strip(), message_id.strip()
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    current = _store.get_message(message_id)
+    if not current or current.get("queue") != queue:
+        return jsonify({"error": "message not found"}), 404
+    run = getattr(g, "run", None)
+    if run and current.get("sender") != run["actor"]:
+        return jsonify({"error": "forbidden", "reason": "only the item's sender or the operator may re-address it"}), 403
+    msg, error = _store.set_route(queue, message_id, recipient or "", group or "")
+    if error == "not found":
+        return jsonify({"error": "message not found"}), 404
+    if error:
+        return jsonify({"error": error}), 409
+    _bus_new_message.set()
+    logger.info("queue_rerouted queue=%s message_id=%s recipient=%s group=%s by=%s", queue, message_id,
+                recipient or "-", group or "-", _actor_from_request(None) or "-")
+    return jsonify({"success": True, "message": msg, "routable": _routable(msg)})
 
 
 @app.route("/bus/queues/renew", methods=["POST"])
@@ -1249,6 +1417,7 @@ def agents_register():
     if not _is_number(ttl) or ttl <= 0:
         errors.append("run_ttl_seconds must be a number > 0")
     grants = _normalize_grants(data.get("grants"), errors) if "grants" in data else None
+    groups = _normalize_groups(data.get("groups"), errors)
     if errors:
         return jsonify({"error": "invalid register payload", "details": errors}), 400
     handle = handle.strip()
@@ -1268,7 +1437,7 @@ def agents_register():
     }
     _store.put_agent(record)
     run, run_token = _store.runs.create(handle, agent_uuid, ttl, role=role, medium=medium, session_id=session_id,
-                                        grants=grants)
+                                        grants=grants, groups=groups)
     _metric_inc("runs_registered")
     logger.debug(
         "agent_registered uuid=%s handle=%s role=%s run_id=%s actor=%s",
@@ -1541,6 +1710,11 @@ def _a2a_send_message(params, run):
         queue = meta.get("queue") or _a2a_default_queue()
         if not isinstance(queue, str) or not queue.strip():
             raise JsonRpcError(INVALID_PARAMS, "metadata.queue must be a non-empty string")
+        route_errors = []
+        recipient, group = _normalize_route(meta, route_errors)
+        if route_errors:
+            raise JsonRpcError(INVALID_PARAMS, "metadata: " + "; ".join(route_errors))
+        route = {key: value for key, value in (("recipient", recipient), ("group", group)) if value}
         if not _grant_allows("queues", queue):
             _metric_inc("grant_denials")
             raise JsonRpcError(PERMISSION_DENIED, f"this agent may not use queue {queue!r}")
@@ -1561,12 +1735,13 @@ def _a2a_send_message(params, run):
             item = _bus_add_message({
                 "protocol": "iac-bus/1.1", "channel": "a2a", "sender": actor, "type": "a2a.task", "message": work,
                 "queue": queue, "priority": 0, "headers": {"a2a_task_id": task_id}, "conversation_id": context_id,
+                **route,
             })
             binding = {"kind": "queue", "message_id": item["id"]}
         else:
             job_id = f"a2a-{task_id}"
             spec = JobSpec.from_dict({"job_id": job_id, "name": (text[:80] or "a2a task"), "steps": [
-                {"id": "work", "queue": queue, "title": text[:120] or "a2a task", "metadata": work}]})
+                {"id": "work", "queue": queue, "title": text[:120] or "a2a task", "metadata": dict(work, **route)}]})
             validate_job_spec(spec)
             with _jobs_lock:
                 payloads = _register_job_locked(spec)
@@ -1828,6 +2003,7 @@ def health():
         "queue_pending_count": pending,
         "queue_leased_count": leased,
         "queue_dead_count": _store.dead_count(),
+        "queue_unroutable_count": len(_unroutable()),
         "jobs_active": jobs_active,
         "locks_held": _store.locks.count(),
         "locks_durable": _store.locks.durable,

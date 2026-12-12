@@ -47,13 +47,14 @@ steps; the prompts you give it need not mention the bus at all.
 | `acquire_lock` / `release_lock` / `renew_lock` | lock a file or folder **before** editing it, release it after |
 | `check_lock` | fencing check right before a commit; fails if the lock expired or was taken over |
 | `list_locks` | who is editing what |
-| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease |
+| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease (only unaddressed ones, yours, or your groups') |
+| `assign_work` | hand a task to the queue: for anyone, one agent (`recipient`) or a group (`group`) |
 | `post_message` / `read_messages` | talk to other agents and humans |
 | `request_decision` / `check_decision` | ask a supervisor or human before a risky step |
 | `report_status` | publish state and a one-line summary |
 
 **4. Check it.** `iac-bus-mcp --check` prints the resolved identity and pings
-the bus. In a session, `/mcp` lists `iac-bus` with 14 tools.
+the bus. In a session, `/mcp` lists `iac-bus` with 15 tools.
 
 ## What you get
 
@@ -73,6 +74,10 @@ the bus. In a session, `/mcp` lists `iac-bus` with 14 tools.
   pending decisions, with Approve and Deny buttons.
 
   ![the bus status page: a pending decision with Approve and Deny, locks, runs, status reports](docs/img/ui.png)
+- **Directed work.** A lead can hand an item to one agent (`recipient`) or a
+  group (`group`, declared when a run registers); nobody else can claim it.
+  Work for an agent or group that is not connected waits, listed, instead of
+  being lost.
 - **Wake-ups.** `iac-bus-runner --queue <q> --workdir <repo>` starts a Claude
   Code session per queued item and returns its reply as the result.
 - **Evidence.** Real Claude Code sessions pass the coordination trial 14/14
@@ -107,7 +112,9 @@ A2A agent can join supervised work.
   Card. It offers two skills: `enqueue-work` (a task becomes a work item our
   coding agents claim) and `run-job` (a one-step orchestration job).
 - **Incoming tasks.** `POST /a2a` (JSON-RPC, `A2A-Version: 1.0`) implements
-  `SendMessage`, `GetTask`, `ListTasks` and `CancelTask`. Task state follows
+  `SendMessage`, `GetTask`, `ListTasks` and `CancelTask`. `metadata.queue`
+  picks the queue; `metadata.recipient` / `metadata.group` hand the work to
+  one bus agent or a group. Task state follows
   the work on the bus. A worker's `request_decision` shows up as
   `TASK_STATE_INPUT_REQUIRED`, and the caller's reply goes back as the
   decision. The worker's ack `result` becomes the task's artifact.
@@ -126,7 +133,8 @@ Walkthrough with real output: [`docs/A2A_DEMO.md`](docs/A2A_DEMO.md) (or run
 ## Features
 - Simple REST endpoints for posting and polling messages
 - In-memory retention with size + time limits
-- Queue-style work leasing (claim/ack/nack)
+- Queue-style work leasing (claim/ack/nack) with retries and dead letters
+- Directed routing: items and messages for one agent or a group
 - Repo path locks with fencing tokens (acquire/renew/release/validate)
 - Optional bearer-token auth
 - Systemd service deployment
@@ -203,6 +211,30 @@ curl -X POST http://<BUS_IP>:8091/bus/queues/redrive -H "Authorization: Bearer $
   -H "Content-Type: application/json" -d '{"queue":"work"}'   # or "message_ids":[...]
 ```
 
+### Directed routing (hand work to one agent or a group)
+Set `recipient` (an agent's handle, or one run's actor `handle#abc123`) and/or
+`group` on a message or queue item. Groups are declared when a run registers.
+Claims and reads honour the address, using the identity the bus derives from
+the run token (a shared-token caller claims unaddressed work only, and reads
+everything). Unaddressed items work as before.
+```bash
+# a reviewer joins the "reviewers" group when it registers
+curl -X POST http://<BUS_IP>:8091/agents/register -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"handle":"reviewer-1","groups":["reviewers"]}'
+# the lead hands an item to that group; the reply says whether any member is live
+curl -X POST http://<BUS_IP>:8091/bus/messages -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channel":"work","queue":"work","group":"reviewers","message":{"task":"review PR 7"}}'
+# -> {"message": {...}, "routable": true}
+# items whose agent or group has no live run wait here (never dropped)
+curl "http://<BUS_IP>:8091/bus/queues/unroutable?queue=work" -H "Authorization: Bearer $BUS_API_TOKEN"
+# the sender (or the operator) re-addresses one
+curl -X POST http://<BUS_IP>:8091/bus/queues/route -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"queue":"work","message_id":"<ID>","recipient":"reviewer-1"}'
+```
+MCP: `BUS_AGENT_GROUPS=reviewers` joins groups; `assign_work(queue, task,
+recipient=, group=)` hands work out. Runner: `--group reviewers`.
+
 ### Swarm harness
 `python scripts/swarm_harness.py --agents 8 --items 120` starts a throwaway bus
 process and runs 8 agents (each with its own run token) through 120 items over
@@ -210,7 +242,11 @@ HTTP: path-lock contention, one agent that crashes holding a lease, one that
 stalls past its lease and then tries to ack, and poison items that always
 fail. It exits non-zero unless every good item has exactly one effect and one
 ack, every poison item is dead-lettered, no two agents were inside one path
-at once, the late ack was refused and no work is left. `--url/--token` points
+at once, the late ack was refused and no work is left. By default the lead
+also hands 8 items to one agent, 16 to a 3-agent group, and 1 to a group
+nobody is in (it must wait, listed as unroutable, until the lead re-addresses
+it halfway through); no routed item may ever reach another agent
+(`--direct/--grouped/--group-size/--unroutable`, `0` to turn off). `--url/--token` points
 it at any bus. Runs in this repo's dev container (2026-12-12, one run each,
 memory store unless noted; readings, not a benchmark):
 
@@ -219,6 +255,8 @@ memory store unless noted; readings, not a benchmark):
 | 8 / 120 / 3 | 116 / 116 | 4 / 4 | 330 | 1 / 1 | 2.9 s |
 | 8 / 120 / 3 (SQLite) | 116 / 116 | 4 / 4 | 298 | 1 / 1 | 3.7 s |
 | 32 / 1000 / 16 (2 crashers, 2 zombies) | 990 / 990 | 10 / 10 | 1140 | 2 / 2 | 20.6 s |
+| 8 / 120 / 3 + 25 routed (memory) | 141 / 141, 0 misrouted | 4 / 4 | 341 | 1 / 1 | 4.5 s |
+| 8 / 120 / 3 + 25 routed (SQLite) | 141 / 141, 0 misrouted | 4 / 4 | 332 | 1 / 1 | 4.8 s |
 
 ### Health check
 ```bash
@@ -227,7 +265,8 @@ curl http://<BUS_IP>:8091/health
 
 Returns `status=ok` plus ops gauges: `uptime_seconds`, `messages_retained`,
 `queue_pending_count`, `queue_leased_count`, `jobs_active`, `version`,
-`git_sha` (when set), `queue_dead_count`, and `process_rss_bytes` when available.
+`git_sha` (when set), `queue_dead_count`, `queue_unroutable_count` (addressed
+items with no live member), and `process_rss_bytes` when available.
 
 ### Metrics (JSON)
 ```bash

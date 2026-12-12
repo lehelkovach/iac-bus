@@ -186,12 +186,46 @@ letters are kept for `BUS_DEAD_LETTER_RETENTION_SECONDS`. A queue holding
 `BUS_QUEUE_MAX_ITEMS` pending + leased items refuses new work with `429`
 (`queue full`) instead.
 
+**Directed routing.** A message or queue item may carry `recipient` and/or
+`group`; reads and claims honour them.
+
+- `recipient` is an agent's handle (any run of that agent) or one run's actor
+  (`handle#abc123`, that run only). `group` is a group name. With both set,
+  the caller must match both. Blank means unaddressed: anyone, as before.
+- A run's groups are declared when it is registered (`groups` on
+  `POST /agents/register`, at most 32) and stay fixed for its life: only the
+  registrar (the shared token) decides who receives a group's work.
+- Who the caller is comes from its run token only, never from `worker` or
+  `sender`. A shared-token caller is nobody in particular: its claims get
+  unaddressed items only, and its reads see everything (the operator's view;
+  the shared token can mint a run with any handle anyway).
+- `POST /bus/queues/claim` skips items not addressed to the caller and hands
+  out the oldest one it may take. Routing survives nacks, lease expiry, dead
+  letters and redrive.
+- `GET /bus/messages` (with a run token) returns unaddressed messages, those
+  addressed to the caller or its groups, and those it sent; `limit`,
+  `since_id` and long-poll work on that view.
+- An addressed queue item with no live member is **unroutable**: it stays
+  queued (never dropped or dead-lettered for it; a restarted agent registers
+  again, so waiting is the safe default; set `ttl_seconds` on the item if the
+  work is time-bound). The post reply says `"routable": false`;
+  `GET /bus/queues/unroutable?queue=<q>` lists such items with an
+  `unroutable_reason` (without `queue`: every queue, unrestricted callers
+  only); `/health` counts them in `queue_unroutable_count`. A live member is
+  an active run that matches the address and whose grants allow the queue.
+- `POST /bus/queues/route {"queue", "message_id", "recipient"?, "group"?}`
+  re-addresses a pending item (absent or blank clears a field). Only the
+  item's sender (by run token) or a shared-token caller may; `409` if it is
+  leased.
+- Orchestration steps are routed by `metadata.recipient` / `metadata.group`;
+  A2A `SendMessage` by `metadata.recipient` / `metadata.group`.
+
 ### GET /health
 Returns health plus ops gauges. Does not require authentication.
 Always includes `status=ok` when the process is serving.
 
 Fields include: `uptime_seconds`, `messages_retained`, `queue_pending_count`,
-`queue_leased_count`, `queue_dead_count`, `jobs_active`, `locks_held`, `locks_durable`, `version`,
+`queue_leased_count`, `queue_dead_count`, `queue_unroutable_count`, `jobs_active`, `locks_held`, `locks_durable`, `version`,
 `git_sha`, `process_rss_bytes`.
 
 Example:
@@ -385,7 +419,9 @@ token and `BUS_WORK_MESSAGE_ID`, runs `claude -p` in `--workdir`, then acks
 with Claude's reply as `result` or nacks without requeue with the reason, and
 ends the agent's run (releasing its locks). The agent never receives the
 shared token. Options: `--model`, `--allow` (extra tool permissions),
-`--agent-timeout`, `--lease` (renewed while the agent runs), `--once`, `--max-items`.
+`--agent-timeout`, `--lease` (renewed while the agent runs), `--once`, `--max-items`,
+`--group` (repeatable, or `RUNNER_GROUPS`: the runner's run joins these
+routing groups, so it also takes work addressed to them).
 
 #### Outbound bridge (`scripts/a2a_bridge.py`)
 Claims items from every registered agent's `outbound_queue`, locks the item's
@@ -400,8 +436,9 @@ Registers an agent and starts a run for it. Needs the shared token (or an
 open bus); a run token gets `403`.
 
 Request: `{"handle", "role"?, "purpose"?, "medium"?: web|slack|ide|api|automation|other,
-"session_id"?, "run_ttl_seconds"? (default 3600, capped at 86400)}`. `handle` is
-1-128 characters of letters, digits and `._:@/+-`.
+"session_id"?, "run_ttl_seconds"? (default 3600, capped at 86400), "grants"?,
+"groups"?}`. `handle` and each group are 1-128 characters of letters, digits
+and `._:@/+-`. `groups` (at most 32) are the routing groups the run belongs to.
 
 `201`: `{"success": true, "agent": {...}, "run": {...}, "actor", "run_token"}`.
 The agent record and the run go through the configured store (both survive a
@@ -684,7 +721,9 @@ All items below are **Planned** unless explicitly marked otherwise.
 - Identity and presence tracking
 - Roles and hierarchy for supervisor/subordinate agents
 - Agent-purpose declaration (`dispatcher`, `coder`, `reviewer`, `observer`)
-- Directed routing and group addressing
+- Directed routing and group addressing (**Done**: `recipient` / `group` on
+  reads and claims, groups declared at registration, unroutable listing,
+  re-addressing)
 - Work leasing and acknowledgements (**Done**: leases, renew, retries with
   backoff, dead letters and redrive)
 - Conversation threads
