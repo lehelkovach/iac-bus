@@ -285,13 +285,28 @@ once, 2 / 2 poison dead-lettered, 20–29 children still to do at the kill,
 one run an ack landed just before the kill and its reply was lost, and the
 child was still joined once.
 
+`--scenario mixed` runs one job that mixes plain steps, a 40-child fan-out
+and two time gates: `plan` -> `map` (fan-out) and three slow `lint-*` steps
+-> `settle` (2 s after `map` completes, a `min_delay_seconds` gate) ->
+`publish` (`not_before_ts` 8 s after the post). With `--store sqlite
+--restart --gate-restart` the bus is SIGKILLed halfway through the fan-out
+(the lint steps are leased at that moment) and again while `publish` waits
+for its time. It exits non-zero unless every step and child had exactly one
+side effect and one ack, the job completed, and both gated steps were posted
+(the bus's own timestamp) not before their gate and within 1 s of it although
+nothing else was happening in the job then. Five runs (2026-12-12, dev
+container): 40 / 40 children and 6 / 6 steps exactly once, 19–20 children
+and 3 plain steps in flight at the first kill, the second kill 1.8–1.9 s
+before the gate, 0.22–0.27 s down, gate lag 0.001–0.003 s, about 10.1 s each.
+
 ### Health check
 ```bash
 curl http://<BUS_IP>:8091/health
 ```
 
 Returns `status=ok` plus ops gauges: `uptime_seconds`, `messages_retained`,
-`queue_pending_count`, `queue_leased_count`, `jobs_active`, `jobs_running`, `jobs_durable`, `version`,
+`queue_pending_count`, `queue_leased_count`, `jobs_active`, `jobs_running`, `jobs_durable`,
+`jobs_next_gate_in_seconds` (the next time gate of any job, or null), `version`,
 `git_sha` (when set), `queue_dead_count`, `queue_unroutable_count` (addressed
 items with no live member), and `process_rss_bytes` when available.
 
@@ -355,6 +370,7 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `BUS_QUEUE_LEASE_SECONDS` | `60` | Default queue lease seconds |
 | `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` on message reads, claims and lock waits |
 | `BUS_CLAIM_WAIT_TICK_SECONDS` | `1` | A long-polling claim re-checks its queue at least this often (safety net) |
+| `BUS_JOB_TIMER_MAX_WAIT_SECONDS` | `5` | The orchestration timer sleeps until the next time gate, at most this long at a time |
 | `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
 | `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
 | `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |
@@ -586,6 +602,23 @@ ack and its result are written in one transaction), and children whose item
 went missing are posted again under the same id. `python
 scripts/swarm_harness.py --scenario fanout --store sqlite --restart` kills
 the bus halfway through a 60-child job and checks all of that.
+
+Plain steps are restart-safe the same way: a step's item id is derived from
+the job and the step, and the job record notes when it is acked (in the
+ack's transaction). After a restart a leased item stays with its worker, a
+dead-lettered one fails the step, and a lost one that was never acked is
+posted again under its id; an acked one never comes back. A plain step still
+completes by its `orchestration.step.status` message; a dead-lettered item
+now fails the step at once (its dependents are skipped) instead of leaving
+the job running, and the unclaimed item of a step that already finished
+(status message, timeout) is withdrawn.
+
+Time gates are kept by a timer: a step with `not_before_ts`, a dependency
+with `min_delay_seconds`, and a pending step's `deadline_ts` take effect when
+their time comes, with no other job event needed, on both stores and after
+a restart. The timer is one thread that sleeps until the earliest gate (at
+most `BUS_JOB_TIMER_MAX_WAIT_SECONDS`, default 5, at a time) and does not
+run while no job waits for the clock.
 
 ## Agent Collaboration Guide (Master / Slave / Sibling)
 

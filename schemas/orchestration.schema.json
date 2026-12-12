@@ -15,8 +15,9 @@
           "type": "string"
         },
         "min_delay_seconds": {
-          "type": "integer",
-          "minimum": 0
+          "type": "number",
+          "minimum": 0,
+          "description": "Seconds the dependency must have been completed before this step is dispatched (kept by the bus's timer)."
         }
       },
       "additionalProperties": false
@@ -86,10 +87,12 @@
           }
         },
         "not_before_ts": {
-          "type": "number"
+          "type": "number",
+          "description": "Unix time before which the step is not dispatched. The bus's timer dispatches it when the time comes (no other job event needed), also after a restart with the SQLite store."
         },
         "deadline_ts": {
-          "type": "number"
+          "type": "number",
+          "description": "Unix time after which a step still pending is timed out (its dependents are skipped). Kept by the same timer."
         },
         "parallel_group": {
           "type": "string"

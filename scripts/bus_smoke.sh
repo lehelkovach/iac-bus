@@ -428,6 +428,41 @@ else
   bad "fan-out job (${fo_result})"
 fi
 
+# 15) time gate: a step with not_before_ts 1 s ahead is dispatched by the
+#     bus's timer with no other job event; a long-poll claim gets it on time
+TG_QUEUE="smoke-gate-$$"
+tg_result="$(
+  TG_QUEUE="${TG_QUEUE}" TG_JOB="smoke-gate-$$" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, time, urllib.request
+base, token, queue, job_id = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["TG_QUEUE"], os.environ["TG_JOB"]
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+gate = time.time() + 1.0
+call("/bus/messages", {"type": "orchestration.job", "sender": "smoke", "message": {"job": {
+    "job_id": job_id, "steps": [{"id": "later", "queue": queue, "not_before_ts": gate}]}}})
+out = {"early": call("/bus/queues/claim", {"queue": queue, "worker": "smoke-gate", "lease_seconds": 30})[0]}
+status, body = call("/bus/queues/claim", {"queue": queue, "worker": "smoke-gate", "lease_seconds": 30,
+                                          "wait_seconds": 5})
+if status == 200:
+    item = body["message"]
+    out["step"] = item["message"]["step"]["id"]
+    out["lag"] = round(item["ts"] - gate, 3)
+    call("/bus/queues/ack", {"queue": queue, "message_id": item["id"], "worker": "smoke-gate",
+                             "lease_id": item["lease_id"]})
+print(json.dumps(out))
+PY
+)"
+tg_ok="$(printf '%s' "${tg_result}" | json_get 'd.get("early")==204 and d.get("step")=="later" and 0 <= d.get("lag", -1) < 1.0')"
+if [[ "${tg_ok}" == "True" ]]; then
+  ok "time-gated step: not handed out early, dispatched by the timer on time"
+else
+  bad "time-gated step (${tg_result})"
+fi
+
 echo
 echo "Smoke summary: ${pass} passed, ${fail} failed"
 if [[ "${fail}" -ne 0 ]]; then

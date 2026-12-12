@@ -577,6 +577,50 @@ def skip_unreachable(job: JobSpec, state: JobState, now: Optional[float] = None)
     return skipped
 
 
+# A deadline passes strictly after ``deadline_ts`` (see update_timeouts): wake just after it.
+DEADLINE_SLACK_SECONDS = 0.001
+
+
+def advance(job: JobSpec, state: JobState, now: Optional[float] = None) -> list[StepSpec]:
+    """One evaluation pass: time out pending steps past their deadline, skip
+    steps that can no longer run (so a timed-out step's dependents end in
+    the same pass), and return the steps that are ready now."""
+    now = _now(now)
+    update_timeouts(job, state, now)
+    skip_unreachable(job, state, now)
+    return get_ready_steps(job, state, now)
+
+
+def next_gate(job: JobSpec, state: JobState, now: Optional[float] = None,
+              dispatched: Iterable[str] = ()) -> Optional[float]:
+    """The earliest future time at which the clock alone can change this
+    job: a pending step's ``not_before_ts``, a completed dependency's
+    ``completed_at + min_delay_seconds``, or a pending step's deadline.
+    Steps in ``dispatched`` already have their item and wait only for their
+    deadline. None when no gate is ahead (only an event can change the job)."""
+    now = _now(now)
+    handed_out = set(dispatched)
+    times: list[float] = []
+    for step in job.steps:
+        if state.get_state(step.step_id).status != StepStatus.PENDING:
+            continue
+        if step.deadline_ts is not None and step.deadline_ts + DEADLINE_SLACK_SECONDS > now:
+            times.append(step.deadline_ts + DEADLINE_SLACK_SECONDS)
+        if step.step_id in handed_out:
+            continue
+        if step.not_before_ts is not None and step.not_before_ts > now:
+            times.append(step.not_before_ts)
+        for dep in step.depends_on:
+            if dep.min_delay_seconds is None:
+                continue
+            dep_state = state.get_state(dep.step_id)
+            if dep_state.status == StepStatus.COMPLETED and dep_state.completed_at is not None:
+                due = dep_state.completed_at + dep.min_delay_seconds
+                if due > now:
+                    times.append(due)
+    return min(times) if times else None
+
+
 def job_summary(job: JobSpec, state: JobState) -> Dict[str, Any]:
     """``status``: running until every step is terminal, then failed if any
     step failed or timed out, canceled if any was skipped, else completed."""

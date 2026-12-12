@@ -218,3 +218,61 @@ def test_the_fan_out_harness_catches_a_child_run_twice_and_a_bad_join():
     assert f"child {good[0]}: 2 effects" in failures
     assert f"child {good[1]}: joined result by a" in failures  # the join must come from the child's own effect
     assert "reduce sum" in failures
+
+
+def test_a_mixed_job_survives_two_kills_and_keeps_its_time_gates():
+    """Plain steps, a 40-child fan-out and two time gates in one job on
+    SQLite. The bus is SIGKILLed halfway through the fan-out (three slow
+    plain steps are leased at that moment) and again while the last step
+    waits for its not_before time. Every step and every child is done
+    exactly once, the job completes, and both gated steps are posted not
+    before their time and within a second of it, though nothing else was
+    happening in the job by then: the timer (re-armed by the restarted bus)
+    dispatched them."""
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store="sqlite", env={"BUS_MAX_MESSAGES": "50"}) as bus:
+        report = harness.MixedJobSwarm(bus.url, token, agents=8, children=40, lints=3, crashers=1,
+                                       restart=bus.restart, gate_restart=True, timeout=90).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["restarts"] == 2 and report["children_left_at_restart"] > 0
+    assert report["plain_steps_in_flight_at_restart"] >= 1
+    assert report["children_done_exactly_once"] == 40 and report["steps_done_exactly_once"] == 6
+    assert set(report["step_deliveries"].values()) == {1}
+    assert report["job_status"] == "completed"
+    assert all(0 <= lag <= 1.0 for lag in report["gate_lag_seconds"].values())
+    assert report["timer_dispatches_last_bus"] >= 1
+
+
+def test_a_mixed_job_keeps_its_time_gates_on_the_memory_store():
+    token = uuid.uuid4().hex
+    with harness.LocalBus(token, store="memory") as bus:
+        report = harness.MixedJobSwarm(bus.url, token, agents=6, children=20, lints=2, crashers=1,
+                                       lint_seconds=0.3, settle_delay=1.0, publish_after=5.0,
+                                       lease_seconds=1.5, timeout=60).run()
+        log = bus.log_text() if not report["ok"] else ""
+    assert report["ok"], (report["failures"], log)
+    assert report["restarts"] == 0 and report["steps_done_exactly_once"] == 5
+    assert all(0 <= lag <= 1.0 for lag in report["gate_lag_seconds"].values())
+
+
+def test_the_mixed_harness_catches_an_early_gate_a_step_run_twice_and_a_late_timer():
+    swarm = harness.MixedJobSwarm("http://unused", "t", agents=3, children=2, lints=1, crashers=0,
+                                  settle_delay=1.0, publish_after=5.0)
+    swarm.publish_not_before = 105.0
+    for i in swarm.good:
+        swarm.effects[i], swarm.acked[i] = ["a"], ["a"]
+    for step in swarm.steps:
+        swarm.step_effects[step], swarm.step_acks[step] = ["a"], ["a"]
+    swarm.step_effects["plan"] = ["a", "b"]
+    swarm.step_posted_ts = {"settle": 100.5, "publish": 108.0}  # settle before map+1s, publish 3 s late
+    job = {"status": "completed", "state": {"map": {"completed_at": 100.0}, "lint-0": {"completed_at": 99.0},
+                                            "settle": {"completed_at": 101.0}}}
+    report = swarm.report_mixed(True, job, {"queue_pending_count": 0, "queue_leased_count": 0},
+                                {"orchestration_timer_dispatches": 0}, 1.0)
+    failures = " | ".join(report["failures"])
+    assert not report["ok"]
+    assert "step plan: 2 effects" in failures
+    assert "step settle was posted 0.500s before its gate" in failures
+    assert "step publish was posted 3.000s after its gate" in failures
+    assert "timer never dispatched" in failures

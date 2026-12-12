@@ -931,6 +931,261 @@ class FanOutSwarm:
         }
 
 
+class MixedJobSwarm(FanOutSwarm):
+    """One job mixing plain steps, a fan-out and time gates, across bus restarts.
+
+    ``plan`` (plain) -> ``map`` (fan-out of ``children``) and ``lint-0..k``
+    (plain, slow: they are still leased when the bus is killed) -> ``settle``
+    (plain; waits ``settle_delay`` seconds after ``map`` completes, a
+    ``min_delay_seconds`` gate, long enough that the lints are done by then) -> ``publish`` (plain; ``not_before_ts`` =
+    the post time + ``publish_after``). Each plain step's agent records its
+    side effect, posts ``completed`` and acks. Plain steps are addressed to
+    a group the crashers are not in; a crasher abandons the first child it
+    gets. With ``restart`` the bus is killed (SIGKILL) once
+    ``restart_after`` of the children are acked, and with ``gate_restart``
+    again while ``publish`` waits for its time, so the restarted bus's timer
+    must dispatch it with no other job event.
+
+    It passes when every step and every child had exactly one side effect
+    and one ack, the job completed, ``settle`` and ``publish`` were posted
+    (the bus's own ``ts`` on the item) not before their gates, and, because
+    nothing else was happening when each gate came, only the timer can have
+    dispatched them: their lag behind the gate is reported and must stay
+    under ``max_gate_lag`` seconds."""
+
+    PLAIN = ("plan", "settle", "publish")
+
+    def __init__(self, url: str, token: str, agents: int = 8, children: int = 40, lints: int = 3,
+                 crashers: int = 1, lease_seconds: float = 4.0, max_attempts: int = 3, wait_seconds: float = 2.0,
+                 work_seconds: float = 0.05, lint_seconds: float = 1.5, settle_delay: float = 2.0,
+                 publish_after: float = 8.0, restart: Optional[Any] = None, restart_after: float = 0.5,
+                 gate_restart: bool = False, max_gate_lag: float = 1.0, timeout: float = 90.0):
+        super().__init__(url, token, agents=agents, children=children, poison=0, crashers=crashers,
+                         lease_seconds=lease_seconds, max_attempts=max_attempts, wait_seconds=wait_seconds,
+                         work_seconds=work_seconds, restart=restart, restart_after=restart_after, timeout=timeout)
+        tag = self.queue.split("-", 1)[1]
+        self.queue, self.job_id = f"mixed-{tag}", f"mixed-{tag}"
+        self.handle_prefix = f"mixed.{tag}.agent"
+        self.lints = [f"lint-{i}" for i in range(lints)]
+        self.lint_seconds, self.settle_delay, self.publish_after = lint_seconds, settle_delay, publish_after
+        self.gate_restart, self.max_gate_lag = gate_restart, max_gate_lag
+        self.steps = ["plan"] + self.lints + ["settle", "publish"]
+        self.step_effects: Dict[str, List[str]] = collections.defaultdict(list)
+        self.step_acks: Dict[str, List[str]] = collections.defaultdict(list)
+        self.step_deliveries: Dict[str, List[str]] = collections.defaultdict(list)
+        self.step_posted_ts: Dict[str, float] = {}
+        self.publish_not_before: Optional[float] = None
+        self.plain_in_flight_at_restart: Optional[int] = None
+        self.gate_restart_left: Optional[float] = None
+
+    def name(self, index: int) -> str:
+        return f"mixed.agent.{index}"
+
+    def setup(self) -> None:
+        lead = Bus(self.url, self.token)
+        steady = f"{self.handle_prefix}.steady"  # plain steps go to this group: never to a crasher
+        for i in range(self.n_agents):
+            body = {"handle": f"{self.handle_prefix}.{i}", "role": "worker", "medium": "automation"}
+            if i >= self.crashers:
+                body["groups"] = [steady]
+            resp = lead.post("/agents/register", body)
+            if resp.status_code != 201:
+                raise RuntimeError(f"register agent {i}: HTTP {resp.status_code} {resp.text[:200]}")
+            self.buses[i] = Bus(self.url, resp.json()["run_token"])
+        self.publish_not_before = time.time() + self.publish_after
+        q, meta = self.queue, {"group": steady}
+        job = {"job_id": self.job_id, "name": "mixed swarm", "steps": [
+            {"id": "plan", "queue": q, "metadata": meta},
+            {"id": "map", "queue": q, "depends_on": ["plan"], "fan_out": {
+                "inputs": [{"n": i} for i in range(self.n_children)], "max_attempts": self.max_attempts}},
+            *({"id": lint, "queue": q, "depends_on": ["plan"], "metadata": meta} for lint in self.lints),
+            {"id": "settle", "queue": q, "metadata": meta, "depends_on": [
+                {"step_id": "map", "min_delay_seconds": self.settle_delay}, *self.lints]},
+            {"id": "publish", "queue": q, "depends_on": ["settle"], "not_before_ts": self.publish_not_before,
+             "metadata": meta},
+        ]}
+        resp = lead.post("/bus/messages", {"type": "orchestration.job", "sender": "mixed.lead",
+                                           "channel": "mixed", "message": {"job": job}})
+        if resp.status_code != 201:
+            raise RuntimeError(f"post job: HTTP {resp.status_code} {resp.text[:200]}")
+
+    def _step(self, bus: Bus, me: str, item: Dict[str, Any]) -> None:
+        step_id = item["message"]["step"]["id"]
+        with self._mutex:
+            self.step_deliveries[step_id].append(me)
+            self.step_posted_ts.setdefault(step_id, item["ts"])
+        renew, _ = self._finish(bus, item, "renew", lease_seconds=max(self.lease_seconds, 5))
+        if renew.status_code != 200:
+            with self._mutex:
+                self.lost_leases += 1
+            return
+        with self._mutex:
+            self.step_effects[step_id].append(me)
+        if step_id.startswith("lint-"):
+            time.sleep(self.lint_seconds)  # still leased when the bus is killed
+        status, _ = self._call(bus, "/bus/messages", {
+            "type": "orchestration.step.status", "channel": "mixed",
+            "message": {"job_id": self.job_id, "step_id": step_id, "status": "completed"}})
+        if status.status_code != 201:
+            with self._mutex:
+                self.errors.append(f"{me} {step_id} status: HTTP {status.status_code} {status.text[:200]}")
+        ack, interrupted = self._finish(bus, item, "ack")
+        with self._mutex:
+            if ack.status_code == 200 or (interrupted and ack.status_code == 404):
+                self.step_acks[step_id].append(me)
+            else:
+                self.errors.append(f"{me} ack of {step_id}: HTTP {ack.status_code} {ack.text[:200]}")
+
+    def agent(self, index: int) -> None:
+        me = self.name(index)
+        bus = self.buses[index]
+        try:
+            while not self.stop.is_set():
+                resp, _ = self._call(bus, "/bus/queues/claim", {"queue": self.queue, "lease_seconds": self.lease_seconds,
+                                                                "wait_seconds": self.wait_seconds})
+                if resp.status_code == 204:
+                    continue
+                if resp.status_code != 200:
+                    raise RuntimeError(f"claim: HTTP {resp.status_code} {resp.text[:200]}")
+                item = resp.json()["message"]
+                if item["type"] == "orchestration.child.assign":
+                    with self._mutex:
+                        self.deliveries[item["message"]["child"]["index"]].append(me)
+                    if index < self.crashers:
+                        with self._mutex:
+                            self.abandoned.append(item["message"]["child"]["index"])
+                        return
+                    self._child(bus, me, item)
+                elif item["type"] == "orchestration.step.assign":
+                    self._step(bus, me, item)
+                else:
+                    raise RuntimeError(f"unexpected item {item['type']}")
+        except Exception as exc:  # noqa: BLE001
+            with self._mutex:
+                self.errors.append(f"{me}: {exc!r}")
+
+    def _plain_in_flight(self) -> int:
+        with self._mutex:
+            return sum(1 for s in self.steps if self.step_effects.get(s) and not self.step_acks.get(s))
+
+    def run(self) -> Dict[str, Any]:
+        started = time.time()
+        self.setup()
+        lead = Bus(self.url, self.token)
+        threads = [threading.Thread(target=self.agent, args=(i,), daemon=True) for i in range(self.n_agents)]
+        for t in threads:
+            t.start()
+        finished = False
+        gate_restarted = False
+        while time.time() - started < self.timeout and not self.errors:
+            done = self._done_count()
+            if self.restart_fn is not None and not self.restarts and done >= self.restart_after * len(self.good):
+                self.children_left_at_restart = len(self.good) - done
+                self.plain_in_flight_at_restart = self._plain_in_flight()
+                self.downtime = self.restart_fn()
+                self.restarts += 1
+            with self._mutex:
+                settled = bool(self.step_acks.get("settle"))
+            left = (self.publish_not_before or 0) - time.time()
+            if (self.gate_restart and self.restart_fn is not None and self.restarts and not gate_restarted
+                    and settled and left > 1.0):
+                self.gate_restart_left = left
+                self.restart_fn()
+                self.restarts += 1
+                gate_restarted = True
+            resp, _ = self._call(lead, f"/bus/orchestration/jobs/{self.job_id}?results=false")
+            if resp.status_code == 200 and resp.json().get("status") != "running":
+                finished = True
+                break
+            time.sleep(0.1)
+        self.stop.set()
+        for t in threads:
+            t.join(timeout=30)
+        resp, _ = self._call(lead, f"/bus/orchestration/jobs/{self.job_id}")
+        job = resp.json() if resp.status_code == 200 else {"error": resp.text[:200]}
+        health = lead.get("/health").json()
+        counters = lead.get("/metrics").json().get("counters", {})
+        return self.report_mixed(finished, job, health, counters, time.time() - started)
+
+    def report_mixed(self, finished: bool, job: Dict[str, Any], health: Dict[str, Any], counters: Dict[str, Any],
+                     elapsed: float) -> Dict[str, Any]:
+        failures: List[str] = []
+        if not finished:
+            failures.append(f"the job did not finish within {self.timeout}s")
+        if job.get("status") != "completed":
+            failures.append(f"job status {job.get('status')!r}, expected 'completed'")
+        for i in self.good:
+            effects = self.effects.get(i, [])
+            acks = self.acked.get(i, []) + self.ack_reply_lost.get(i, [])
+            if len(effects) != 1 or len(acks) != 1:
+                failures.append(f"child {i}: {len(effects)} effects, {len(acks)} acks")
+        for step_id in self.steps:
+            effects, acks = self.step_effects.get(step_id, []), self.step_acks.get(step_id, [])
+            if len(effects) != 1 or len(acks) != 1:
+                failures.append(f"step {step_id}: {len(effects)} effects {effects}, {len(acks)} acks")
+        state = job.get("state") or {}
+        done_at = {sid: (st or {}).get("completed_at") for sid, st in state.items()}
+        map_done, settle_done = done_at.get("map"), done_at.get("settle")
+        lint_done = [done_at.get(lint) for lint in self.lints]
+        # The last event before each gate: if it came before the gate, only the timer can have dispatched the step.
+        settle_before = None if map_done is None or None in lint_done else max([map_done] + lint_done)
+        lags: Dict[str, Optional[float]] = {}
+        for step_id, gate, before in (("settle", (map_done or 0) + self.settle_delay, settle_before),
+                                      ("publish", self.publish_not_before, settle_done)):
+            posted = self.step_posted_ts.get(step_id)
+            if posted is None or gate is None or before is None:
+                failures.append(f"step {step_id} was never posted")
+                continue
+            lags[step_id] = round(posted - gate, 3)
+            if posted < gate:
+                failures.append(f"step {step_id} was posted {gate - posted:.3f}s before its gate")
+            elif before > gate:
+                failures.append(f"step {step_id}: its dependency finished after the gate; the gate proves nothing")
+            elif posted - gate > self.max_gate_lag:
+                failures.append(f"step {step_id} was posted {posted - gate:.3f}s after its gate "
+                                f"(the timer should have dispatched it within {self.max_gate_lag}s)")
+        if len(self.abandoned) != self.crashers:
+            failures.append(f"{len(self.abandoned)} children abandoned, expected {self.crashers}")
+        for i in self.abandoned:
+            if len(self.deliveries.get(i, [])) < 2:
+                failures.append(f"child {i} abandoned by a crasher was never redelivered")
+        expected_restarts = 0 if self.restart_fn is None else (2 if self.gate_restart else 1)
+        if self.restarts != expected_restarts:
+            failures.append(f"{self.restarts} restarts, expected {expected_restarts}")
+        if self.restarts and not self.children_left_at_restart:
+            failures.append("the restart came after every child was done: it proves nothing")
+        if counters.get("orchestration_timer_dispatches", 0) < 1:
+            failures.append("the (last) bus's timer never dispatched anything")
+        if health.get("queue_pending_count") or health.get("queue_leased_count"):
+            failures.append(f"bus still holds work: pending={health.get('queue_pending_count')} "
+                            f"leased={health.get('queue_leased_count')}")
+        failures.extend(self.errors)
+        return {
+            "ok": not failures,
+            "failures": failures[:50],
+            "agents": self.n_agents, "children": self.n_children, "plain_steps": len(self.steps),
+            "crashers": self.crashers,
+            "children_done_exactly_once": sum(1 for i in self.good if len(self.effects.get(i, [])) == 1
+                                              and len(self.acked.get(i, []) + self.ack_reply_lost.get(i, [])) == 1),
+            "steps_done_exactly_once": sum(1 for s in self.steps if len(self.step_effects.get(s, [])) == 1
+                                           and len(self.step_acks.get(s, [])) == 1),
+            "step_deliveries": {s: len(self.step_deliveries.get(s, [])) for s in self.steps},
+            "items_redelivered": sum(1 for d in self.deliveries.values() if len(d) > 1),
+            "restarts": self.restarts,
+            "children_left_at_restart": self.children_left_at_restart,
+            "plain_steps_in_flight_at_restart": self.plain_in_flight_at_restart,
+            "gate_restart_seconds_before_publish": (round(self.gate_restart_left, 2)
+                                                    if self.gate_restart_left is not None else None),
+            "downtime_seconds": round(self.downtime, 2) if self.downtime is not None else None,
+            "calls_cut_by_restart": self.connection_errors,
+            "gate_lag_seconds": lags,
+            "timer_dispatches_last_bus": counters.get("orchestration_timer_dispatches"),
+            "job_status": job.get("status"),
+            "elapsed_seconds": round(elapsed, 2),
+            "bus_version": health.get("version"),
+        }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", help="bus to test; default: start a fresh local bus process")
@@ -952,12 +1207,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--wait", type=float, default=2.0, help="claim long-poll seconds (0 = poll every 20 ms)")
     ap.add_argument("--idle", type=float, default=1.0, help="seconds the agents idle before any work is posted")
     ap.add_argument("--urgent", type=int, default=6, help="priority-9 items the lead posts halfway through")
-    ap.add_argument("--scenario", default="swarm", choices=("swarm", "fanout"))
+    ap.add_argument("--scenario", default="swarm", choices=("swarm", "fanout", "mixed"))
     ap.add_argument("--children", type=int, default=60, help="fanout: children of the map step")
-    ap.add_argument("--restart", action="store_true", help="fanout: kill and restart the local bus halfway")
+    ap.add_argument("--restart", action="store_true", help="fanout/mixed: kill and restart the local bus halfway")
+    ap.add_argument("--gate-restart", action="store_true",
+                    help="mixed: kill and restart the bus again while a time-gated step waits")
     args = ap.parse_args(argv)
     if args.scenario == "fanout":
         return _main_fanout(args)
+    if args.scenario == "mixed":
+        return _main_mixed(args)
     kwargs = dict(agents=args.agents, items=args.items, paths=args.paths, poison=args.poison,
                   crashers=args.crashers, zombies=args.zombies, lease_seconds=args.lease,
                   max_attempts=args.max_attempts, timeout=args.timeout, direct=args.direct,
@@ -986,6 +1245,22 @@ def _main_fanout(args: argparse.Namespace) -> int:
         token = args.token or uuid.uuid4().hex
         with LocalBus(token, store=args.store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
             report = FanOutSwarm(bus.url, token, restart=bus.restart if args.restart else None, **kwargs).run()
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def _main_mixed(args: argparse.Namespace) -> int:
+    kwargs = dict(agents=args.agents, children=min(args.children, 40), crashers=args.crashers,
+                  lease_seconds=max(args.lease, 4.0), max_attempts=args.max_attempts, wait_seconds=args.wait,
+                  timeout=args.timeout, gate_restart=args.gate_restart)
+    if args.url:
+        report = MixedJobSwarm(args.url, args.token, **kwargs).run()
+    else:
+        if args.restart and args.store != "sqlite":
+            raise SystemExit("--restart needs --store sqlite (the memory store forgets everything)")
+        token = args.token or uuid.uuid4().hex
+        with LocalBus(token, store=args.store, env={"BUS_MAX_MESSAGES": "50"}) as bus:
+            report = MixedJobSwarm(bus.url, token, restart=bus.restart if args.restart else None, **kwargs).run()
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

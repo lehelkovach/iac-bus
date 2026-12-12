@@ -49,8 +49,7 @@ claim calls 8 (long-poll) vs 311-358 (20 ms polling) per 1 s, calls per item
 2.9-3.8 vs 5.5-6.3; 0 urgent items jumped. Fixed a harness zombie race.
 pytest 371 (286 before), smoke 23/23.
 
-**Done on branch `iac-fanout1` (2026-12-12, draft PR into dev, not
-merged): fan-out/fan-in jobs and durable orchestration.** A step with
+**Done on dev (2026-12-12, PR #38): fan-out/fan-in jobs and durable orchestration.** A step with
 `fan_out.inputs` becomes one ordinary queue item per input
 (`orchestration.child.assign`); acks carry bounded results (default 4 KiB,
 413 above); the step completes when no child is out and `min_success`
@@ -63,6 +62,33 @@ resumes. Harness `--scenario fanout --store sqlite --restart`: 60 children
 on 8 agents, SIGKILL halfway, every good child exactly once, join correct,
 job completed. pytest 428 (371 before), smoke 24/24.
 
+**Done on branch `iac-restart2` (2026-12-12, draft PR into dev, not
+merged): restart-safe plain steps and a timer for time gates.** A plain
+step's item id is derived from job nonce + step (`step:` prefix); the job
+state keeps `items: {step: {message_id, acked}}` and the ack writes `acked`
+in the same SQLite transaction as the delete. Restore: pending/leased stays,
+dead-lettered fails the step (dependents skipped), missing and unacked is
+re-posted under its id, acked never; records from an older bus (no `items`)
+are left alone. A plain step item dead-lettered at runtime now fails the
+step (was: job stuck `running`); redrive does not reopen it. Reposting a job
+id withdraws unclaimed plain items too, and so does a plain step finishing
+(status, timeout) before its item was claimed. Fixed in restore: a fan-out step
+whose gate passed while the bus was down had its children posted twice
+(SQLite refused the duplicate id at startup). `job_timer.DueTimer`: one
+thread, sleeps until the earliest `not_before_ts` / `min_delay_seconds` /
+`deadline_ts` gate (≤ `BUS_JOB_TIMER_MAX_WAIT_SECONDS`, 5), exits when
+nothing is due, re-armed on restore; `orchestration.next_gate()` and
+`advance()` (timeouts then skips in one pass). `/health`
+`jobs_next_gate_in_seconds`; counters `orchestration_steps_reposted`,
+`orchestration_steps_dead_lettered`, `orchestration_timer_dispatches`.
+Harness `--scenario mixed --store sqlite --restart --gate-restart`: plan ->
+40-child map + 3 slow lints -> settle (map + 2 s) -> publish (post + 8 s),
+SIGKILL mid fan-out (3 plain steps leased) and again 1.8-1.9 s before the
+publish gate; five runs: 40/40 children and 6/6 steps exactly once, job
+completed, gate lag 0.001-0.003 s. Mutations caught: no timer poke (job
+never finishes), restore re-posting acked/finished plain items (steps run
+2-3 times). pytest 467 (428 before), smoke 25/25 on both stores.
+
 **Plan of record:** [`docs/IDENTITY-AND-AUTHORITY.md`](../docs/IDENTITY-AND-AUTHORITY.md)
 (principal → agent → run, grants in Track B). ID1–ID3 shipped in 0.2.0 as
 run tokens, grants and locks with fencing.
@@ -71,10 +97,10 @@ run tokens, grants and locks with fencing.
 1. Claim fairness across senders or queues (a sender flooding priority 100
    starves everyone else today), and a claim that long-polls several queues
    at once (the runner splits its wait between queues).
-2. Fan-out follow-ups: plain steps advance only by status messages (an ack
-   of a step's item does not complete it, so a lost plain-step item is not
-   re-posted after a crash); time gates (`not_before_ts`) are only checked
-   when some job event happens; no per-sender quota on jobs.
+2. Orchestration follow-ups: no per-sender quota on jobs; a plain step
+   failed by a dead letter is not reopened by redriving its item; an ack
+   could optionally complete a plain step (today only its status message
+   does).
 
 **Also on branches, unmerged:** `skills/openclaw/iac_bus.py` (extranet
 branch); `claude/iac-bus-benefits-z0qmp6` (forward-paged `since_id`, lost

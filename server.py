@@ -87,6 +87,7 @@ from orchestration import (
     JobSpec,
     StepState,
     StepStatus,
+    advance,
     build_job_state,
     get_ready_steps,
     job_summary,
@@ -95,10 +96,11 @@ from orchestration import (
     mark_step_failed,
     mark_step_running,
     mark_step_skipped,
-    skip_unreachable,
+    next_gate,
     validate_job_spec,
 )
 from claim_waiters import ClaimWaiters, Waiter
+from job_timer import DEFAULT_MAX_WAIT_SECONDS as JOB_TIMER_DEFAULT_MAX_WAIT, DueTimer
 from store import (
     BACKENDS,
     DEFAULT_DB_PATH,
@@ -134,6 +136,10 @@ BUS_WAIT_SECONDS_MAX = int(os.environ.get("BUS_WAIT_SECONDS_MAX", "30"))
 # A long-polling claim re-checks its queue at least this often, even when no
 # lease or retry backoff is due (a safety net; wake-ups are event-driven).
 BUS_CLAIM_WAIT_TICK_SECONDS = float(os.environ.get("BUS_CLAIM_WAIT_TICK_SECONDS", "1"))
+# The orchestration timer (job_timer.py) sleeps until the next time gate, at
+# most this long at a time.
+BUS_JOB_TIMER_MAX_WAIT_SECONDS = float(
+    os.environ.get("BUS_JOB_TIMER_MAX_WAIT_SECONDS", str(JOB_TIMER_DEFAULT_MAX_WAIT)))
 # Queue reliability: every delivery is an attempt; a nack or an expired lease
 # fails it. At BUS_QUEUE_MAX_ATTEMPTS (0 = no limit) the item is dead-lettered.
 # A nack retries after BUS_QUEUE_RETRY_BASE_SECONDS * 2^(attempts-1), capped
@@ -202,6 +208,9 @@ _jobs_lock = threading.RLock()
 # job's nonce, so a restarted bus can re-post a lost child under the same id.
 _child_index = {}
 _CHILD_ID_NAMESPACE = uuid.UUID("6f1c3b8e-5d0a-4c55-9a51-2b7f0c1d9e47")
+# Plain step item id -> (job_id, step_id). Derived the same way (``step:``
+# prefix), so a restarted bus can tell a lost step item from an acked one.
+_step_index = {}
 
 _STARTED_AT = time.time()
 
@@ -229,6 +238,9 @@ _metrics = {
     "orchestration_children_done": 0,
     "orchestration_children_failed": 0,
     "orchestration_jobs_restored": 0,
+    "orchestration_steps_reposted": 0,
+    "orchestration_steps_dead_lettered": 0,
+    "orchestration_timer_dispatches": 0,
     "locks_acquired": 0,
     "lock_conflicts": 0,
     "locks_renewed": 0,
@@ -613,15 +625,18 @@ def _step_priority(step):
     return max(PRIORITY_MIN, min(int(step.priority or 0), PRIORITY_MAX))
 
 
-def _build_assignment_payload(job, step, job_entry=None):
-    """A ready step as a queue item. A step that depends on fan-out steps
-    gets their joins under ``fan_in`` (results in input order, failed children)."""
+def _build_assignment_payload(job, step, job_entry=None, message_id=None):
+    """A ready step as a queue item (under ``message_id``, the step's derived
+    id). A step that depends on fan-out steps gets their joins under
+    ``fan_in`` (results in input order, failed children)."""
     message = {"job_id": job.job_id, "step": step.to_dict()}
     fans = (job_entry or {}).get("fanout") or {}
     fan_in = {dep.step_id: fans[dep.step_id].join() for dep in step.depends_on if dep.step_id in fans}
     if fan_in:
         message["fan_in"] = fan_in
+    payload = {"id": message_id} if message_id else {}
     return {
+        **payload,
         **_route_of(step),
         "protocol": "iac-bus/1.1",
         "channel": "orchestration",
@@ -635,6 +650,18 @@ def _build_assignment_payload(job, step, job_entry=None):
 
 def _child_message_id(nonce, step_id, index):
     return uuid.uuid5(_CHILD_ID_NAMESPACE, f"{nonce}/{step_id}/{index}").hex
+
+
+def _step_message_id(nonce, step_id):
+    """A plain step's item id (the nonce is hex, so it never meets a child's)."""
+    return uuid.uuid5(_CHILD_ID_NAMESPACE, f"step:{nonce}/{step_id}").hex
+
+
+def _step_item_payload(job_entry, step_id):
+    """A plain step's item, built again from the job (a restore re-posts it under its id)."""
+    spec = job_entry["spec"]
+    return _build_assignment_payload(spec, spec.step_map()[step_id], job_entry,
+                                     message_id=job_entry["items"][step_id]["message_id"])
 
 
 def _child_payload(job, step, child):
@@ -669,6 +696,7 @@ def _job_state_dict(job_entry):
         "steps": {sid: st.to_dict() for sid, st in job_entry["state"].step_states.items()},
         "dispatched": sorted(job_entry["dispatched"]),
         "nonce": job_entry["nonce"],
+        "items": {sid: dict(item) for sid, item in job_entry["items"].items()},
     }
 
 
@@ -691,13 +719,15 @@ def _dispatch_ready_steps_locked(job_entry, now=None, children_changed=()):
     spec, state = job_entry["spec"], job_entry["state"]
     rows = list(children_changed)
     payloads = []
-    skip_unreachable(spec, state, now)
-    for step in get_ready_steps(spec, state, now):
+    for step in advance(spec, state, now):
         if step.step_id in job_entry["dispatched"]:
             continue
         job_entry["dispatched"].add(step.step_id)
         if step.fan_out is None:
-            payloads.append(_build_assignment_payload(spec, step, job_entry))
+            message_id = _step_message_id(job_entry["nonce"], step.step_id)
+            job_entry["items"][step.step_id] = {"message_id": message_id, "acked": False}
+            _step_index[message_id] = (spec.job_id, step.step_id)
+            payloads.append(_build_assignment_payload(spec, step, job_entry, message_id=message_id))
             continue
         mark_step_running(state, step.step_id, now=now, assigned_to="fan-out")
         children = [ChildState(index=i, message_id=_child_message_id(job_entry["nonce"], step.step_id, i))
@@ -707,8 +737,54 @@ def _dispatch_ready_steps_locked(job_entry, now=None, children_changed=()):
             _child_index[child.message_id] = (spec.job_id, step.step_id, child.index)
             rows.append(_child_row(spec.job_id, step.step_id, child))
             payloads.append(_child_payload(spec, step, child))
+    _withdraw_closed_items_locked(job_entry)
     _persist_job_locked(job_entry, rows)
+    _schedule_gates_locked(job_entry, now)
     return payloads
+
+
+def _withdraw_closed_items_locked(job_entry):
+    """A plain step that finished (by a status message, a timeout or a dead
+    letter) while its item was still unclaimed: take the item off the queue
+    so nobody runs a finished step. A leased item is left to its worker."""
+    state, closed = job_entry["state"], job_entry["closed_items"]
+    for step_id, item in job_entry["items"].items():
+        if step_id in closed or item["acked"] or not state.get_state(step_id).status.terminal:
+            continue
+        closed.add(step_id)
+        _store.delete_message(item["message_id"], only_pending=True)
+
+
+def _schedule_gates_locked(job_entry, now):
+    """Note when the clock alone can next change this job, and tell the timer."""
+    job_entry["next_gate"] = next_gate(job_entry["spec"], job_entry["state"], now, job_entry["dispatched"])
+    if job_entry["next_gate"] is not None:
+        _job_timer.poke()
+
+
+def _jobs_next_gate():
+    """The earliest time gate of any job (``time.time()`` value), or None."""
+    with _jobs_lock:
+        gates = [entry["next_gate"] for entry in _jobs.values() if entry.get("next_gate") is not None]
+    return min(gates) if gates else None
+
+
+def _on_jobs_due():
+    """The timer's callback: dispatch what the clock made ready (or timed out)."""
+    now = time.time()
+    payloads = []
+    fired = 0
+    with _jobs_lock:
+        for entry in list(_jobs.values()):
+            gate = entry.get("next_gate")
+            if gate is None or gate > now:
+                continue
+            fired += 1
+            payloads += _dispatch_ready_steps_locked(entry, now=now)
+    if fired:
+        _metric_inc("orchestration_timer_dispatches", fired)
+        logger.info("orchestration_timer_fired jobs=%s items=%s", fired, len(payloads))
+    _post_assignments(payloads)
 
 
 def _withdraw_children_locked(job_entry, step_id, reason, now):
@@ -725,12 +801,18 @@ def _withdraw_children_locked(job_entry, step_id, reason, now):
 
 
 def _drop_job_locked(job_entry):
-    """A job replaced by a new one with the same id: forget its children."""
+    """A job replaced by a new one with the same id: forget its children and
+    step items (the unclaimed ones leave the queue)."""
+    job_entry["next_gate"] = None
     for step_id, fan in job_entry["fanout"].items():
         for child in fan.children:
             _child_index.pop(child.message_id, None)
             if child.status == CHILD_PENDING:
                 _store.delete_message(child.message_id, only_pending=True)
+    for item in job_entry["items"].values():
+        _step_index.pop(item["message_id"], None)
+        if not item["acked"]:
+            _store.delete_message(item["message_id"], only_pending=True)
 
 
 def _register_job_locked(job_spec):
@@ -745,6 +827,9 @@ def _register_job_locked(job_spec):
         "dispatched": set(),
         "nonce": uuid.uuid4().hex,
         "fanout": {},
+        "items": {},
+        "closed_items": set(),
+        "next_gate": None,
         "created_at": now,
     }
     _jobs[job_spec.job_id] = job_entry
@@ -861,6 +946,67 @@ def _ack_child(queue, message_id, worker, lease_id, result):
             payloads = _resolve_fan_out_locked(job_entry, step_id, now)
     _post_assignments(payloads)
     return msg, None, 200, info
+
+
+def _open_step_item_locked(message_id):
+    """(job_entry, step_id, item) for the current item of a plain step, else None."""
+    binding = _step_index.get(message_id)
+    if binding is None:
+        return None
+    job_id, step_id = binding
+    job_entry = _jobs.get(job_id)
+    item = job_entry["items"].get(step_id) if job_entry else None
+    if item is None or item["message_id"] != message_id:
+        return None
+    return job_entry, step_id, item
+
+
+def _ack_step_item(queue, message_id, worker, lease_id):
+    """Ack a plain step's item: the store deletes it and records, in the same
+    transaction, that the step's item was acked (so a restarted bus never
+    posts it again). The step itself still completes by its status message."""
+    _bus_prune()  # outside _jobs_lock: pruning can dead-letter items (hooks)
+    with _jobs_lock:
+        found = _open_step_item_locked(message_id)
+        if found is not None:
+            job_entry, _step_id, item = found
+            item["acked"] = True
+            job = (job_entry["spec"].job_id, _job_state_dict(job_entry), _job_status(job_entry))
+            msg, error = _store.ack_queue(queue, message_id, worker, lease_id, job=job)
+            if error:
+                item["acked"] = False
+            return msg, error
+    # the item of a replaced job: an ordinary ack
+    return _ack_queue_message(queue, message_id, worker, lease_id, requeue=False)
+
+
+def _on_step_item_dead(message):
+    """A plain step's item was dead-lettered: the step fails (its dependents
+    are skipped) instead of the job waiting for it forever."""
+    if message.get("id") not in _step_index:
+        return
+    with _jobs_lock:
+        found = _open_step_item_locked(message["id"])
+        if found is None:
+            return
+        job_entry, step_id, _item = found
+        step_state = job_entry["state"].get_state(step_id)
+        if step_state.status.terminal:
+            return
+        now = time.time()
+        step_state.mark(StepStatus.FAILED, now)
+        step_state.reason = _dead_reason(message)
+        _metric_inc("orchestration_steps_dead_lettered")
+        logger.info("orchestration_step_dead_lettered job_id=%s step_id=%s message_id=%s",
+                    job_entry["spec"].job_id, step_id, message["id"])
+        payloads = _dispatch_ready_steps_locked(job_entry, now=now)
+    _post_assignments(payloads)
+
+
+def _dead_reason(message):
+    detail = message.get("last_error") or message.get("dead_reason") or ""
+    reason = "its queue item was dead-lettered" + (f": {detail}" if detail else "")
+    return reason[:LOCK_REASON_MAX_CHARS]
 
 
 def _on_child_dead(message):
@@ -1029,6 +1175,7 @@ def _on_queue_event(kind, message):
     _a2a_on_queue_done(message, acked=False, requeue=False, result=None,
                        reason=message.get("last_error") or message.get("dead_reason") or "")
     _on_child_dead(message)
+    _on_step_item_dead(message)
 
 
 _store.on_queue_event = _on_queue_event
@@ -1295,6 +1442,8 @@ def bus_ack_queue_message():
                                                data.get("result"))
         if code == 413:
             return jsonify({"error": error}), 413
+    elif message_id.strip() in _step_index:
+        msg, error = _ack_step_item(queue.strip(), message_id.strip(), worker.strip(), lease_id.strip())
     else:
         msg, error = _ack_queue_message(
             queue.strip(),
@@ -1510,6 +1659,8 @@ def bus_get_orchestration_job(job_id):
         state = {step_id: step_state.to_dict() for step_id, step_state in entry["state"].step_states.items()}
         summary = job_summary(entry["spec"], entry["state"])
         body = {"job": job, "state": state, "status": summary["status"], "progress": summary["steps"]}
+        if entry["items"]:
+            body["items"] = {sid: dict(item) for sid, item in entry["items"].items()}
         if entry["fanout"]:
             body["fan_out"] = {sid: fan.join(include_results) for sid, fan in entry["fanout"].items()}
     return jsonify(body)
@@ -2359,6 +2510,7 @@ def health():
         "jobs_active": jobs_active,
         "jobs_running": jobs_running,
         "jobs_durable": _store.jobs.durable,
+        "jobs_next_gate_in_seconds": _seconds_until(_jobs_next_gate()),
         "locks_held": _store.locks.count(),
         "locks_durable": _store.locks.durable,
         "runs_active": _store.runs.active_count(),
@@ -2400,6 +2552,9 @@ def metrics():
             "orchestration_children_done": _metrics["orchestration_children_done"],
             "orchestration_children_failed": _metrics["orchestration_children_failed"],
             "orchestration_jobs_restored": _metrics["orchestration_jobs_restored"],
+            "orchestration_steps_reposted": _metrics["orchestration_steps_reposted"],
+            "orchestration_steps_dead_lettered": _metrics["orchestration_steps_dead_lettered"],
+            "orchestration_timer_dispatches": _metrics["orchestration_timer_dispatches"],
             "locks_acquired": _metrics["locks_acquired"],
             "lock_conflicts": _metrics["lock_conflicts"],
             "locks_renewed": _metrics["locks_renewed"],
@@ -2433,24 +2588,30 @@ def metrics():
     })
 
 
+def _seconds_until(when):
+    return None if when is None else round(max(when - time.time(), 0.0), 3)
+
+
 def _restore_jobs():
     """Rebuild orchestration jobs from a durable store after a restart.
 
-    Step states and child rows come from the store; the queue is the truth
-    for children still out: one whose item is pending or leased stays as it
-    is (its worker keeps its lease and can still ack), one whose item was
-    dead-lettered while the job record missed it fails, and one whose item
-    is gone without a result (never posted, or lost) is posted again under
-    the same id. A child that was acked is never posted again: its ack and
-    its result were saved in one transaction. Barriers that resolved, and
-    steps that became ready, are then dispatched."""
+    Step states, step items and child rows come from the store; the queue is
+    the truth for work still out. A fan-out child or a plain step's item
+    that is pending or leased stays as it is (its worker keeps its lease and
+    can still ack); one that was dead-lettered while the job record missed
+    it fails (the child, or the plain step); one that is gone without a
+    result or an ack (never posted, or lost) is posted again under the same
+    id. Nothing that was acked is posted again: an ack and its record are
+    saved in one transaction. Barriers that resolved, steps that became
+    ready (time gates that passed while the bus was down included) are then
+    dispatched, and the timer is armed for the gates still ahead."""
     if not _store.jobs.durable:
         return 0
     rows_by_step = {}
     for row in _store.jobs.load_children():
         rows_by_step.setdefault((row["job_id"], row["step_id"]), []).append(row)
     to_post = []
-    restored = 0
+    restored = reposted_steps = 0
     now = time.time()
     for record in _store.jobs.load_jobs():
         try:
@@ -2460,12 +2621,16 @@ def _restore_jobs():
             for step_id, step_state in (saved.get("steps") or {}).items():
                 if step_id in state.step_states:
                     state.step_states[step_id] = StepState.from_dict(step_state)
+            items = {sid: {"message_id": str(item["message_id"]), "acked": bool(item.get("acked"))}
+                     for sid, item in (saved.get("items") or {}).items() if sid in state.step_states}
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("orchestration_restore_skipped job_id=%s error=%s", record.get("job_id"), exc)
             continue
+        # A record written before step item ids were derived has no "items":
+        # its dispatched plain steps are left as they are.
         entry = {"spec": spec, "state": state, "dispatched": set(saved.get("dispatched") or []),
-                 "nonce": saved.get("nonce") or uuid.uuid4().hex, "fanout": {},
-                 "created_at": record.get("created_at") or now}
+                 "nonce": saved.get("nonce") or uuid.uuid4().hex, "fanout": {}, "items": items,
+                 "closed_items": set(), "next_gate": None, "created_at": record.get("created_at") or now}
         changed = []
         for step in spec.steps:
             rows = rows_by_step.get((spec.job_id, step.step_id))
@@ -2483,6 +2648,16 @@ def _restore_jobs():
                     fan.finish(child.index, CHILD_FAILED, now=now,
                                error=item.get("last_error") or item.get("dead_reason") or "dead-lettered")
                     changed.append(_child_row(spec.job_id, step.step_id, child))
+        for step_id, item in items.items():
+            _step_index[item["message_id"]] = (spec.job_id, step_id)
+            step_state = state.get_state(step_id)
+            if item["acked"] or step_state.status.terminal:
+                continue
+            queued = _store.get_message(item["message_id"])
+            if queued is not None and queued.get("status") == STATUS_DEAD:
+                step_state.mark(StepStatus.FAILED, now)
+                step_state.reason = _dead_reason(queued)
+                _metric_inc("orchestration_steps_dead_lettered")
         with _jobs_lock:
             _jobs[spec.job_id] = entry
             payloads = []
@@ -2490,21 +2665,40 @@ def _restore_jobs():
                 payloads += _resolve_fan_out_locked(entry, step_id, now, changed)
                 changed = []
             payloads += _dispatch_ready_steps_locked(entry, now=now, children_changed=changed)
-            # Children still out whose item is gone: post them again (same id).
+            # Work still out whose item is gone: post it again (same id). Items
+            # dispatched just now are in ``payloads`` already.
+            fresh = {p.get("id") for p in payloads}
             for step_id, fan in entry["fanout"].items():
                 if state.get_state(step_id).status.terminal:
                     continue
                 step = spec.step_map()[step_id]
                 for child in fan.children:
-                    if child.status == CHILD_PENDING and _store.get_message(child.message_id) is None:
+                    if (child.status == CHILD_PENDING and child.message_id not in fresh
+                            and _store.get_message(child.message_id) is None):
                         payloads.append(_child_payload(spec, step, child))
+            for step_id, item in entry["items"].items():
+                if (item["acked"] or state.get_state(step_id).status.terminal or item["message_id"] in fresh
+                        or _store.get_message(item["message_id"]) is not None):
+                    continue
+                payloads.append(_step_item_payload(entry, step_id))
+                reposted_steps += 1
         to_post += payloads
         restored += 1
     _post_assignments(to_post)
+    if reposted_steps:
+        _metric_inc("orchestration_steps_reposted", reposted_steps)
     if restored:
         _metric_inc("orchestration_jobs_restored", restored)
-        logger.info("orchestration_jobs_restored count=%s items_posted=%s", restored, len(to_post))
+        logger.info("orchestration_jobs_restored count=%s items_posted=%s steps_reposted=%s",
+                    restored, len(to_post), reposted_steps)
     return restored
+
+
+# One timer per process. A module reloaded in place (tests) stops the old one.
+_previous_job_timer = globals().get("_job_timer")
+if _previous_job_timer is not None:
+    _previous_job_timer.stop()
+_job_timer = DueTimer(_jobs_next_gate, _on_jobs_due, max_wait=BUS_JOB_TIMER_MAX_WAIT_SECONDS)
 
 
 _restore_jobs()

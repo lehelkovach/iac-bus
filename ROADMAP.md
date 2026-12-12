@@ -45,6 +45,14 @@ says what exists and what does not.
       Dependent steps get the join (`fan_in`); `GET /bus/orchestration/jobs/{id}`
       shows status and done/failed/pending counts. Both stores; durable on
       SQLite.
+- [x] Restart-safe plain steps and time gates: a plain step's item id is
+      derived from the job and the step and its ack is recorded with the
+      job (one transaction); a restarted bus keeps leased items, fails steps
+      whose item was dead-lettered, re-posts lost unacked items under their
+      id and never an acked one. A dead-lettered plain step item fails the
+      step at runtime too. A timer (`job_timer.py`) dispatches
+      `not_before_ts` / `min_delay_seconds` gates and times out `deadline_ts`
+      on time with no other job event, on both stores and after a restart.
 - [ ] Conversation threads and correlation IDs. Partial: `conversation_id`
       and `reply_to` are carried; no query by thread.
 
@@ -53,8 +61,9 @@ says what exists and what does not.
       `IAC_BUS_DB=<path>`): messages, queue leases, agents, locks with the
       fencing counter, runs, A2A tasks and orchestration jobs (step states,
       fan-out children and their results) survive a restart; a restarted bus
-      resumes running jobs (in-flight children keep their leases, lost ones
-      are re-posted under their own ids, acked ones never come back).
+      resumes running jobs (in-flight children and plain step items keep
+      their leases, lost ones are re-posted under their own ids, acked ones
+      never come back; time gates are re-armed).
       Redis/Postgres not started.
 - [x] Dead-letter queues + retry/backoff policies: per-item `attempts` /
       `max_attempts`, nack backoff (`BUS_QUEUE_RETRY_*`, `delay_seconds`),

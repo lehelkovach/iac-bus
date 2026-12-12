@@ -409,11 +409,13 @@ class MemoryStore(_QueuePolicy):
 
     def ack_queue(
         self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False,
-        child: Optional[Dict[str, Any]] = None,
+        child: Optional[Dict[str, Any]] = None, job: Optional[Tuple[str, Dict[str, Any], str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Ack: the work is done and the item leaves the queue.
         (``requeue=True`` is the old spelling of a plain nack.) ``child`` is
-        the fan-out child row to save with the ack (durable stores only)."""
+        the fan-out child row, ``job`` the ``(job_id, state, status)`` of the
+        job whose plain step item this is, to save with the ack (durable
+        stores only)."""
         if requeue:
             return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
         with self._lock:
@@ -1089,7 +1091,7 @@ class SqliteStore(_QueuePolicy):
 
     def ack_queue(
         self, queue: str, message_id: str, worker: str, lease_id: str, requeue: bool = False,
-        child: Optional[Dict[str, Any]] = None,
+        child: Optional[Dict[str, Any]] = None, job: Optional[Tuple[str, Dict[str, Any], str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if requeue:
             return self.nack_queue(queue, message_id, worker, lease_id, now=time.time())
@@ -1100,6 +1102,8 @@ class SqliteStore(_QueuePolicy):
             self._conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
             if child is not None:  # same transaction: gone from the queue <=> result recorded
                 self.jobs._write_children([child])
+            if job is not None:  # same transaction: gone from the queue <=> the job knows it was acked
+                self.jobs._write_state(*job)
             self._conn.commit()
             return message, None
 
