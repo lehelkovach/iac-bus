@@ -305,6 +305,37 @@ else
   bad "A2A round trip (task=${task_id:-none} state=${a2a_state:-none})"
 fi
 
+# 12) directed routing: an item for one group reaches a member only
+ROUTE_QUEUE="smoke-route-$$"
+ROUTE_GROUP="smoke-group-$$"
+run_auth() {
+  printf 'Authorization: Bearer %s' "$(lock_body "$(lock_post /agents/register "$1")" | json_get 'd.get("run_token","")')"
+}
+OUTSIDER_AUTH="$(run_auth '{"handle":"smoke-outsider","run_ttl_seconds":120}')"
+MEMBER_AUTH="$(run_auth "{\"handle\":\"smoke-member\",\"run_ttl_seconds\":120,\"groups\":[\"${ROUTE_GROUP}\"]}")"
+route_post="$(lock_body "$(lock_post /bus/messages "{\"channel\":\"${CHANNEL}\",\"queue\":\"${ROUTE_QUEUE}\",\"group\":\"${ROUTE_GROUP}\",\"message\":\"for the group\"}")")"
+route_id="$(printf '%s' "${route_post}" | json_get 'd.get("message",{}).get("id","")')"
+route_flag="$(printf '%s' "${route_post}" | json_get 'd.get("routable")')"
+route_claim() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST "${BUS_URL}/bus/queues/claim" -H "$1" \
+    -H 'Content-Type: application/json' -d "{\"queue\":\"${ROUTE_QUEUE}\",\"lease_seconds\":30}"
+}
+outsider_code="$(route_claim "${OUTSIDER_AUTH}")"
+member_item="$(curl -sS -X POST "${BUS_URL}/bus/queues/claim" -H "${MEMBER_AUTH}" -H 'Content-Type: application/json' \
+  -d "{\"queue\":\"${ROUTE_QUEUE}\",\"lease_seconds\":30}")"
+member_got="$(printf '%s' "${member_item}" | json_get 'd.get("message",{}).get("id","")')"
+member_lease="$(printf '%s' "${member_item}" | json_get 'd.get("message",{}).get("lease_id","")')"
+curl -sS -o /dev/null -X POST "${BUS_URL}/bus/queues/ack" -H "${MEMBER_AUTH}" -H 'Content-Type: application/json' \
+  -d "{\"queue\":\"${ROUTE_QUEUE}\",\"message_id\":\"${member_got}\",\"lease_id\":\"${member_lease}\"}"
+for auth in "${OUTSIDER_AUTH}" "${MEMBER_AUTH}"; do
+  curl -sS -o /dev/null -X POST "${BUS_URL}/agents/runs/end" -H "${auth}" -H 'Content-Type: application/json' -d '{}'
+done
+if [[ "${route_flag}" == "True" && "${outsider_code}" == "204" && -n "${route_id}" && "${member_got}" == "${route_id}" ]]; then
+  ok "group-addressed item: outsider gets nothing (204), member claims it"
+else
+  bad "directed routing (routable=${route_flag} outsider=${outsider_code} member_got=${member_got:-none} want=${route_id:-none})"
+fi
+
 echo
 echo "Smoke summary: ${pass} passed, ${fail} failed"
 if [[ "${fail}" -ne 0 ]]; then

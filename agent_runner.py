@@ -101,11 +101,16 @@ def parse_claude_output(stdout: str) -> Dict[str, Any]:
     return {}
 
 
+def parse_groups(raw: str) -> List[str]:
+    """``"reviewers, docs"`` -> ``["reviewers", "docs"]``."""
+    return [g.strip() for g in (raw or "").split(",") if g.strip()]
+
+
 class Runner:
     def __init__(self, bus_url: str, shared_token: str, queues: List[str], workdir: Path, repo: str = "",
                  handle: str = "runner", agent_cmd: str = "claude", model: str = "", lease: int = 3600,
                  agent_timeout: int = 1800, allowed_tools: Optional[List[str]] = None, poll: float = 5.0,
-                 session: Optional[requests.Session] = None):
+                 session: Optional[requests.Session] = None, groups: Optional[List[str]] = None):
         self.bus_url = bus_url.rstrip("/")
         self.shared = BusAPI(bus_url, shared_token, session)
         self.bus = BusAPI(bus_url, shared_token, session)
@@ -119,6 +124,8 @@ class Runner:
         self.agent_timeout = agent_timeout
         self.allowed_tools = allowed_tools or DEFAULT_TOOLS
         self.poll = poll
+        # Routing groups the runner's run joins: it then also takes work addressed to them.
+        self.groups = list(groups or [])
         self.actor = handle
         self.history: List[Dict[str, Any]] = []
 
@@ -126,13 +133,17 @@ class Runner:
         print(f"[runner] {line}", flush=True)
 
     def start(self) -> "Runner":
-        status, data = self.shared.post("/agents/register", {"handle": self.handle, "role": "runner",
-                                                             "medium": "automation", "run_ttl_seconds": 86400})
+        body: Dict[str, Any] = {"handle": self.handle, "role": "runner", "medium": "automation",
+                                "run_ttl_seconds": 86400}
+        if self.groups:
+            body["groups"] = self.groups
+        status, data = self.shared.post("/agents/register", body)
         if status != 201 or not (data or {}).get("run_token"):
             raise SystemExit(f"could not register the runner's run: {status} {data}")
         self.bus.token = data["run_token"]
         self.actor = data["actor"]
-        self.say(f"running as {self.actor}; queues {self.queues}; workdir {self.workdir}")
+        self.say(f"running as {self.actor}; queues {self.queues}; workdir {self.workdir}"
+                 + (f"; groups {self.groups}" if self.groups else ""))
         return self
 
     def stop(self) -> None:
@@ -251,6 +262,9 @@ def main() -> int:
     ap.add_argument("--workdir", default=".", help="repository checkout the agent works in")
     ap.add_argument("--repo", default="", help="lock scope (default: the workdir's folder name)")
     ap.add_argument("--handle", default=os.environ.get("RUNNER_HANDLE", "runner"))
+    ap.add_argument("--group", action="append", default=parse_groups(os.environ.get("RUNNER_GROUPS", "")),
+                    help="routing group to join, so work addressed to it reaches this runner (repeatable; "
+                         "default $RUNNER_GROUPS, comma-separated)")
     ap.add_argument("--agent-cmd", default="claude")
     ap.add_argument("--model", default="")
     ap.add_argument("--lease", type=int, default=3600)
@@ -265,7 +279,8 @@ def main() -> int:
         raise SystemExit("set BUS_URL and BUS_API_TOKEN")
     runner = Runner(bus_url, os.environ.get("BUS_API_TOKEN", ""), args.queue, Path(args.workdir), repo=args.repo,
                     handle=args.handle, agent_cmd=args.agent_cmd, model=args.model, lease=args.lease,
-                    agent_timeout=args.agent_timeout, allowed_tools=DEFAULT_TOOLS + args.allow).start()
+                    agent_timeout=args.agent_timeout, allowed_tools=DEFAULT_TOOLS + args.allow,
+                    groups=args.group).start()
     try:
         if args.once:
             print(f"processed {runner.process_once(args.max_items)} item(s)")

@@ -55,6 +55,7 @@ This guide registers it for two Claude Code sessions, **agent A** and
 | `BUS_AUTO_STATUS` | `1` | Post a status message whenever the session claims, acks or hands back work; `0` turns it off |
 | `BUS_APPROVAL_FOR` | deleting or renaming files, merging, deploying, changing a public API or schema | Steps that need an approved `request_decision` first, even when the task asks for them; `none` turns it off |
 | `BUS_RUN_TOKEN` | empty | A run token minted by a launcher, used instead of registering |
+| `BUS_AGENT_GROUPS` | empty | Comma-separated routing groups this session joins when it registers, e.g. `reviewers,docs`; work and messages addressed to them reach it |
 
 **Identity.** The adapter registers a run at startup and the bus names it
 `<BUS_AGENT_ID>#<run>`, for example `claude.a#3f2a1c`. Every later request
@@ -156,7 +157,7 @@ project `.mcp.json` entry with the same name; entries are not merged.
 
 ### Check it
 
-- Inside each session, `/mcp` should show `iac-bus` connected with 14 tools.
+- Inside each session, `/mcp` should show `iac-bus` connected with 15 tools.
 - From a shell, `claude mcp list` shows the status and `claude mcp get iac-bus`
   shows the entry and any issue.
 - For spawn problems, start with `claude --debug='mcp'`.
@@ -233,6 +234,11 @@ curl -s -X POST http://127.0.0.1:8101/bus/messages \
 ```
 
 Then tell the agent to `claim_work` from queue `your-repo-tasks`.
+
+To hand it to one agent or a group only, add `"recipient":"<handle>"` or
+`"group":"<group>"` (sessions join groups with `BUS_AGENT_GROUPS`). A lead
+session can do the same with the `assign_work` tool. Work for an agent or group
+that is not connected waits; `GET /bus/queues/unroutable?queue=...` lists it.
 
 ## 7. Behaviour to know
 

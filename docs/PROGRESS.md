@@ -11,7 +11,7 @@ The plan of record for identity and coordination is
 | --- | --- | --- |
 | **L0** | HTTP bus, queues, orchestration jobs, local smoke/pytest | **Done** (master) |
 | **L1** | `wait_seconds`, richer `/health` + `/metrics`, structured logs, expanded smoke | **Done** on `dev` (PR #17) |
-| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals) |
+| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups on branch `iac-routing1` (draft PR, 2026-12-12) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
 | **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); orchestration jobs still in memory; no Postgres or event ledger |
@@ -32,6 +32,26 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 2b | Per-run tokens; the bus derives the caller from its token | `claude/iac-bus-p2b-run-tokens-vhy9iw` | **Merged** (#23) |
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
+
+### Directed routing (2026-12-12, branch `iac-routing1`, draft PR into `dev`)
+
+- Claims and reads honour `recipient` / `group`. `recipient` is a handle
+  (any run of that agent) or one run's actor; groups are declared in
+  `groups` at `/agents/register` and fixed for the run. Identity from the run
+  token only; a shared-token caller claims unaddressed items only and reads
+  everything.
+- Unroutable items (no active run that matches and may claim the queue) stay
+  queued: `routable:false` on the post, `GET /bus/queues/unroutable`,
+  `queue_unroutable_count` on `/health`, `POST /bus/queues/route` to
+  re-address. Never dead-lettered for lack of a member.
+- Both stores; SQLite files from older buses get the routing columns
+  backfilled from the JSON body. MCP `assign_work` + `BUS_AGENT_GROUPS`, A2A
+  `metadata.recipient/group`, orchestration step metadata, runner `--group`.
+- Gates: `pytest -q` 286 passed (235 before); swarm routing scenario on both
+  stores (8 agents; 8 direct, 16 group, 1 unroutable item among 60; 0
+  misrouted, every item exactly once); a mutation that drops routing from
+  claims fails the harness (29 misrouted); `scripts/bus_smoke.sh` 21/21
+  locally (new routing check).
 
 ### Phase 1 facts
 

@@ -128,3 +128,17 @@ def test_runner_renews_the_lease_while_the_agent_runs(bus, monkeypatch):
     health = _get(bus, "/health").json()
     assert health["queue_pending_count"] == 0 and health["queue_leased_count"] == 0
     assert _get(bus, "/metrics").json()["counters"]["queue_renews"] >= 1
+
+
+def test_runner_serves_its_groups(bus):
+    resp = bus["session"].post(bus["url"] + "/bus/messages", headers=SHARED, json={
+        "channel": "work", "queue": "repo-tasks", "sender": "lead", "group": "reviewers",
+        "message": {"instructions": "Review src/x.py"}})
+    assert resp.status_code == 201 and resp.json()["routable"] is False
+    outsider = _runner(bus)
+    assert outsider.process_once() == 0
+    member = _runner(bus, groups=["reviewers"])
+    run = _get(bus, "/agents/whoami", token=member.bus.token).json()["run"]
+    assert run["groups"] == ["reviewers"]
+    assert member.process_once() == 1
+    assert agent_runner.parse_groups("reviewers, docs ,") == ["reviewers", "docs"]

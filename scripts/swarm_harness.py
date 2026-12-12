@@ -21,6 +21,19 @@ Some agents misbehave on purpose:
 * ``poison`` items fail every time they are tried (they must end up dead-
   lettered after ``max_attempts``, not retried forever and not lost).
 
+With directed routing on (``direct``, ``grouped``, ``unroutable``), the lead
+also hands items to particular agents:
+
+* ``direct`` items are addressed (by handle) to one agent;
+* ``grouped`` items to a group of ``group_size`` agents, declared when those
+  agents register their runs;
+* ``unroutable`` items to a group nobody is in. They must stay queued and be
+  listed by ``/bus/queues/unroutable``, never handed to anyone, until the lead
+  re-addresses them to the group halfway through the run.
+
+No routed item may ever be delivered to an agent outside its audience, and
+each must still be done exactly once.
+
 The run passes when every good item has exactly one effect and exactly one
 successful ack, every poison item is in the dead-letter list, no two agents
 were ever inside one path at once, at least one lock conflict was refused,
@@ -49,7 +62,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -134,9 +147,13 @@ class LocalBus:
 class Swarm:
     def __init__(self, url: str, token: str, agents: int = 8, items: int = 120, paths: int = 3, poison: int = 4,
                  crashers: int = 1, zombies: int = 1, lease_seconds: float = 2.0, max_attempts: int = 3,
-                 work_seconds: float = 0.02, timeout: float = 90.0, repo: str = "swarm"):
+                 work_seconds: float = 0.02, timeout: float = 90.0, repo: str = "swarm", direct: int = 0,
+                 grouped: int = 0, group_size: int = 3, unroutable: int = 0):
         if crashers + zombies >= agents:
             raise ValueError("at least one well-behaved agent is needed")
+        routing = direct or grouped or unroutable
+        if routing and crashers + zombies + group_size + 1 > agents:
+            raise ValueError("routing needs group_size + 1 well-behaved agents besides crashers and zombies")
         self.url, self.token = url, token
         self.n_agents, self.n_items, self.n_paths, self.n_poison = agents, items, paths, poison
         self.crashers, self.zombies = crashers, zombies
@@ -159,26 +176,112 @@ class Swarm:
         self.stop = threading.Event()
         self.good: set = set()
         self.poison: set = set()
+        # Directed routing. The last agent is the direct target; the
+        # group_size agents before it form the group.
+        self.n_direct, self.n_grouped, self.n_unroutable = direct, grouped, unroutable
+        tag = self.queue.split("-", 1)[1]
+        self.group = f"swarm.reviewers.{tag}"
+        self.nobody_group = f"swarm.nobody.{tag}"
+        self.target = agents - 1
+        self.members = set(range(agents - 1 - group_size, agents - 1)) if routing else set()
+        self.allowed: Dict[str, set] = {}  # routed item id -> the agents that may be handed it
+        self.routes: Dict[str, str] = {}  # routed item id -> "recipient" | "group" | "unroutable"
+        self.routable_flags: Dict[str, bool] = {}  # what the bus said when the item was posted
+        self.unroutable_items: set = set()
+        self.unroutable_listed: set = set()
+        self.rerouted: set = set()
+        self.pre_reroute_deliveries: Dict[str, int] = {}
+        self.buses: Dict[int, Bus] = {}
 
     # ------------------------------------------------------------------ setup
-    def _register(self, handle: str) -> Bus:
-        resp = Bus(self.url, self.token).post("/agents/register", {"handle": handle, "role": "worker",
-                                                                    "medium": "automation"})
+    def name(self, index: int) -> str:
+        return f"swarm.agent.{index}"
+
+    def handle(self, index: int) -> str:
+        # Unique per swarm, so a run against a shared bus cannot route to someone else's agents.
+        return f"swarm.{self.queue.split('-', 1)[1]}.agent.{index}"
+
+    def _register(self, handle: str, groups: Optional[List[str]] = None) -> Bus:
+        body: Dict[str, Any] = {"handle": handle, "role": "worker", "medium": "automation"}
+        if groups:
+            body["groups"] = groups
+        resp = Bus(self.url, self.token).post("/agents/register", body)
         if resp.status_code != 201:
             raise RuntimeError(f"register {handle}: HTTP {resp.status_code} {resp.text[:200]}")
         return Bus(self.url, resp.json()["run_token"])
 
+    def register_agents(self) -> None:
+        """Every agent gets its own run before the lead hands anything out, so
+        the lead can see which addressed items have a live audience."""
+        for i in range(self.n_agents):
+            self.buses[i] = self._register(self.handle(i), [self.group] if i in self.members else None)
+
+    def _routed_plan(self) -> List[Tuple[str, Dict[str, str], set]]:
+        target = {self.name(self.target)}
+        members = {self.name(i) for i in self.members}
+        plan = [("recipient", {"recipient": self.handle(self.target)}, target)] * self.n_direct
+        plan += [("group", {"group": self.group}, members)] * self.n_grouped
+        plan += [("unroutable", {"group": self.nobody_group}, set())] * self.n_unroutable
+        # Spread them out: direct, group and unroutable items interleaved.
+        return [plan[i] for i in sorted(range(len(plan)), key=lambda i: (i * 7919) % max(len(plan), 1))]
+
     def enqueue(self) -> None:
-        lead = self._register("swarm.lead")
+        self.lead = self._register("swarm.lead")
         poison_every = max(1, self.n_items // max(1, self.n_poison)) if self.n_poison else 0
+        routed = self._routed_plan()
+        every = max(1, self.n_items // max(1, len(routed))) if routed else 0
+        number = 0
         for i in range(self.n_items):
+            if routed and i % every == 0:
+                self._post_routed(number, routed.pop(0))
+                number += 1
             poison = bool(poison_every) and i % poison_every == poison_every - 1 and len(self.poison) < self.n_poison
-            body = {"item": i, "path": f"src/mod{i % self.n_paths}.py", "poison": poison}
-            resp = lead.post("/bus/messages", {"channel": "swarm", "queue": self.queue, "message": body,
-                                               "type": "task", "max_attempts": self.max_attempts})
+            body = {"item": number, "path": f"src/mod{number % self.n_paths}.py", "poison": poison}
+            resp = self.lead.post("/bus/messages", {"channel": "swarm", "queue": self.queue, "message": body,
+                                                    "type": "task", "max_attempts": self.max_attempts})
             if resp.status_code != 201:
-                raise RuntimeError(f"enqueue {i}: HTTP {resp.status_code} {resp.text[:200]}")
+                raise RuntimeError(f"enqueue {number}: HTTP {resp.status_code} {resp.text[:200]}")
             (self.poison if poison else self.good).add(resp.json()["message"]["id"])
+            number += 1
+        while routed:
+            self._post_routed(number, routed.pop(0))
+            number += 1
+
+    def _post_routed(self, number: int, routed: Tuple[str, Dict[str, str], set]) -> None:
+        kind, address, allowed = routed
+        body = {"item": number, "path": f"src/mod{number % self.n_paths}.py", "poison": False, "route": kind}
+        resp = self.lead.post("/bus/messages", dict({"channel": "swarm", "queue": self.queue, "message": body,
+                                                     "type": "task", "max_attempts": self.max_attempts}, **address))
+        if resp.status_code != 201:
+            raise RuntimeError(f"enqueue routed {number}: HTTP {resp.status_code} {resp.text[:200]}")
+        item_id = resp.json()["message"]["id"]
+        self.good.add(item_id)
+        self.routes[item_id] = kind
+        self.allowed[item_id] = allowed
+        self.routable_flags[item_id] = resp.json().get("routable")
+        if kind == "unroutable":
+            self.unroutable_items.add(item_id)
+
+    def _unroutable_ids(self) -> set:
+        resp = self.lead.get(f"/bus/queues/unroutable?queue={self.queue}&limit=1000")
+        if resp.status_code != 200:
+            raise RuntimeError(f"unroutable: HTTP {resp.status_code} {resp.text[:200]}")
+        return {m["id"] for m in resp.json()["messages"]}
+
+    def reroute(self) -> None:
+        """The lead re-addresses the waiting items to the real group."""
+        members = {self.name(i) for i in self.members}
+        for item_id in sorted(self.unroutable_items):
+            with self._mutex:
+                self.pre_reroute_deliveries[item_id] = len(self.deliveries.get(item_id, []))
+                self.allowed[item_id] = members  # from here on the group may take it
+            resp = self.lead.post("/bus/queues/route", {"queue": self.queue, "message_id": item_id,
+                                                        "group": self.group})
+            if resp.status_code != 200:  # e.g. 404: someone was handed it and acked it already
+                with self._mutex:
+                    self.errors.append(f"reroute {item_id}: HTTP {resp.status_code} {resp.text[:200]}")
+                continue
+            self.rerouted.add(item_id)
 
     # ----------------------------------------------------------------- agents
     def _claim(self, bus: Bus, me: str) -> Optional[Dict[str, Any]]:
@@ -247,9 +350,9 @@ class Swarm:
             bus.post("/bus/locks/release", {"lock_id": lock["lock_id"]})
 
     def agent(self, index: int) -> None:
-        me = f"swarm.agent.{index}"
+        me = self.name(index)
         try:
-            bus = self._register(me)
+            bus = self.buses.get(index) or self._register(self.handle(index))
             kind = "crasher" if index < self.crashers else "zombie" if index < self.crashers + self.zombies else "worker"
             while not self.stop.is_set():
                 item = self._claim(bus, me)
@@ -288,16 +391,24 @@ class Swarm:
 
     def run(self) -> Dict[str, Any]:
         started = time.time()
+        self.register_agents()
         self.enqueue()
+        if self.unroutable_items:
+            self.unroutable_listed = self._unroutable_ids()
         lead = Bus(self.url, self.token)
         threads = [threading.Thread(target=self.agent, args=(i,), daemon=True) for i in range(self.n_agents)]
         for t in threads:
             t.start()
         dead: set = set()
         finished = False
+        others = self.good - self.unroutable_items
         while time.time() - started < self.timeout:
             with self._mutex:
                 acked = {i for i, who in self.acks.items() if who}
+            if self.unroutable_items and not self.rerouted and len(acked & others) * 2 >= len(others):
+                # Halfway through: the unroutable items have waited long enough.
+                self.unroutable_listed &= self._unroutable_ids()  # still listed, still waiting
+                self.reroute()
             if self.good <= acked:
                 dead = self._dead_ids(lead)
                 if self.poison <= dead:
@@ -351,7 +462,28 @@ class Swarm:
         if health.get("queue_pending_count") or health.get("queue_leased_count"):
             failures.append(f"bus still holds work: pending={health.get('queue_pending_count')} "
                             f"leased={health.get('queue_leased_count')}")
+        for item_id, allowed in self.allowed.items():
+            for who in self.deliveries.get(item_id, []):
+                if who not in allowed:
+                    failures.append(f"item {item_id} addressed to {self.routes.get(item_id)} was delivered to {who}")
+        for item_id, count in self.pre_reroute_deliveries.items():
+            if count:
+                failures.append(f"unroutable item {item_id} was delivered before it was re-addressed ({count}x)")
+        if self.unroutable_listed != self.unroutable_items:
+            failures.append(f"unroutable listing {sorted(self.unroutable_listed)} != "
+                            f"expected {sorted(self.unroutable_items)}")
+        for item_id, routable in self.routable_flags.items():
+            if routable is not (self.routes[item_id] != "unroutable"):
+                failures.append(f"item {item_id} ({self.routes[item_id]}) was posted with routable={routable}")
+        if self.unroutable_items and self.rerouted != self.unroutable_items:
+            failures.append(f"{len(self.rerouted)} of {len(self.unroutable_items)} unroutable items re-addressed")
         failures.extend(self.errors)
+        misrouted = sum(1 for item_id, allowed in self.allowed.items()
+                        for who in self.deliveries.get(item_id, []) if who not in allowed)
+
+        def done_by(kinds: Tuple[str, ...]) -> List[str]:
+            return sorted({who for i, kind in self.routes.items() if kind in kinds for who in self.acks.get(i, [])})
+
         redelivered = sum(1 for d in self.deliveries.values() if len(d) > 1)
         return {
             "ok": not failures,
@@ -369,6 +501,13 @@ class Swarm:
             "stale_fences": self.stale_fences,
             "lost_leases": self.lost_leases,
             "agents_that_did_work": len({who for whos in self.acks.values() for who in whos}),
+            "direct_items": self.n_direct, "group_items": self.n_grouped,
+            "unroutable_items": len(self.unroutable_items),
+            "misrouted_deliveries": misrouted,
+            "unroutable_listed": len(self.unroutable_listed),
+            "rerouted": len(self.rerouted),
+            "direct_done_by": done_by(("recipient",)),
+            "group_done_by": done_by(("group", "unroutable")),
             "elapsed_seconds": round(elapsed, 2),
             "bus_version": health.get("version"),
         }
@@ -388,10 +527,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--lease", type=float, default=2.0, help="lease seconds per claim")
     ap.add_argument("--max-attempts", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=90.0)
+    ap.add_argument("--direct", type=int, default=8, help="items the lead addresses to one agent")
+    ap.add_argument("--grouped", type=int, default=16, help="items the lead addresses to a group")
+    ap.add_argument("--group-size", type=int, default=3)
+    ap.add_argument("--unroutable", type=int, default=1, help="items for a group nobody is in (re-addressed later)")
     args = ap.parse_args(argv)
     kwargs = dict(agents=args.agents, items=args.items, paths=args.paths, poison=args.poison,
                   crashers=args.crashers, zombies=args.zombies, lease_seconds=args.lease,
-                  max_attempts=args.max_attempts, timeout=args.timeout)
+                  max_attempts=args.max_attempts, timeout=args.timeout, direct=args.direct,
+                  grouped=args.grouped, group_size=args.group_size, unroutable=args.unroutable)
     if args.url:
         report = Swarm(args.url, args.token, **kwargs).run()
     else:

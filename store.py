@@ -28,6 +28,15 @@ Queue items are never evicted by the message cap or the retention window;
 only an explicit ``ttl_seconds`` on a pending item, or the dead-letter
 retention, removes them.
 
+Directed routing: a message or queue item may carry ``recipient`` (an agent's
+handle, or one run's actor ``handle#abc123``) and/or ``group``. Reads and
+claims take an ``Audience`` (who is asking, derived by the bus from a run
+token) and only return what is routed to it: unaddressed items, items for its
+handle or actor, items for one of its groups (both must match when both are
+set), and for reads also what it sent. ``audience=None`` means no filter (the
+operator's view and internal callers). Addressed items are never dropped for
+lack of a member; ``list_addressed`` lets the bus report the unroutable ones.
+
 Both backends keep the message dict shape the HTTP API already returns, so
 switching backend never changes a response body. Orchestration job state and
 the metrics counters stay in memory in either mode.
@@ -41,6 +50,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from locks import MemoryLockTable
@@ -63,6 +73,54 @@ BACKEND_SQLITE = "sqlite"
 BACKENDS = (BACKEND_MEMORY, BACKEND_SQLITE)
 
 DEFAULT_DB_PATH = "iac-bus.db"
+
+
+@dataclass(frozen=True)
+class Audience:
+    """Who is reading or claiming, as the bus knows it from a run token.
+
+    ``Audience()`` (nobody in particular, e.g. a shared-token caller) sees and
+    claims only unaddressed items."""
+
+    actor: str = ""
+    handle: str = ""
+    groups: Tuple[str, ...] = ()
+
+
+def routed_to(message: Dict[str, Any], audience: Optional[Audience]) -> bool:
+    """True if ``message`` is for ``audience`` (``None``: no filter)."""
+    if audience is None:
+        return True
+    recipient = message.get("recipient") or ""
+    group = message.get("group") or ""
+    if recipient and recipient not in {audience.actor, audience.handle} - {""}:
+        return False
+    if group and group not in audience.groups:
+        return False
+    return True
+
+
+def visible_to(message: Dict[str, Any], audience: Optional[Audience]) -> bool:
+    """Reads: what is routed to the reader, plus what the reader sent."""
+    if routed_to(message, audience):
+        return True
+    return bool(audience.actor) and message.get("sender") == audience.actor
+
+
+def _route_sql(audience: Optional[Audience], include_sent: bool = False) -> Tuple[str, List[Any]]:
+    """The SQL twin of ``routed_to`` / ``visible_to`` over the routing columns."""
+    if audience is None:
+        return "1=1", []
+    names = [n for n in (audience.actor, audience.handle) if n]
+    clause = "(recipient=''" + "".join(" OR recipient=?" for _ in names) + ")"
+    params: List[Any] = list(names)
+    groups = list(audience.groups)
+    clause += " AND (route_group=''" + (f" OR route_group IN ({','.join('?' for _ in groups)})" if groups else "") + ")"
+    params.extend(groups)
+    if include_sent and audience.actor:
+        clause = f"(({clause}) OR sender=?)"
+        params.append(audience.actor)
+    return clause, params
 
 
 def _message_is_expired(message: Dict[str, Any], now: float, retention_seconds: float) -> bool:
@@ -109,6 +167,14 @@ def _fail_attempt(message: Dict[str, Any], now: float, error: str, delay: float)
     return False
 
 
+def _apply_route(message: Dict[str, Any], recipient: str, group: str) -> None:
+    for key, value in (("recipient", recipient), ("group", group)):
+        if value:
+            message[key] = value
+        else:
+            message.pop(key, None)
+
+
 def _redrive(message: Dict[str, Any]) -> None:
     _release(message)
     message["attempts"] = 0
@@ -124,6 +190,10 @@ def _queue_item_is_expired(message: Dict[str, Any], now: float, dead_retention: 
     ttl_seconds = message.get("ttl_seconds")
     return (message.get("status") == STATUS_PENDING and ttl_seconds is not None
             and now - message["ts"] > ttl_seconds)
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
 
 
 class _QueuePolicy:
@@ -232,7 +302,7 @@ class MemoryStore(_QueuePolicy):
         self._emit(events)
 
     def list_messages(
-        self, channel: str, since_id: str, include_queue: bool, limit: int
+        self, channel: str, since_id: str, include_queue: bool, limit: int, audience: Optional[Audience] = None
     ) -> List[Dict[str, Any]]:
         with self._lock:
             msgs = list(self.messages)
@@ -240,6 +310,8 @@ class MemoryStore(_QueuePolicy):
             msgs = [m for m in msgs if m["channel"] == channel]
         if not include_queue:
             msgs = [m for m in msgs if not m.get("queue")]
+        if audience is not None:
+            msgs = [m for m in msgs if visible_to(m, audience)]
         if since_id:
             try:
                 idx = next(i for i, m in enumerate(msgs) if m["id"] == since_id)
@@ -249,8 +321,9 @@ class MemoryStore(_QueuePolicy):
         return msgs[-limit:]
 
     def claim_queue(
-        self, queue: str, worker: str, lease_seconds: float, now: float
+        self, queue: str, worker: str, lease_seconds: float, now: float, audience: Optional[Audience] = None
     ) -> Optional[Dict[str, Any]]:
+        """Lease the oldest ready item in ``queue`` that is routed to ``audience``."""
         events: List[Tuple[str, Dict[str, Any]]] = []
         claimed = None
         with self._lock:
@@ -264,6 +337,8 @@ class MemoryStore(_QueuePolicy):
                 if message.get("status") != STATUS_PENDING:
                     continue
                 if float(message.get("not_before") or 0) > now:
+                    continue
+                if not routed_to(message, audience):
                     continue
                 _lease_to(message, worker, lease_seconds, now)
                 claimed = dict(message)
@@ -339,6 +414,27 @@ class MemoryStore(_QueuePolicy):
                 _redrive(message)
                 moved.append(dict(message))
         return moved
+
+    def list_addressed(self, queue: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Pending queue items with a recipient or group (oldest first); the
+        bus checks each against live runs to find the unroutable ones."""
+        with self._lock:
+            return [dict(m) for m in self.messages
+                    if m.get("queue") and (queue is None or m.get("queue") == queue)
+                    and m.get("status") == STATUS_PENDING and (m.get("recipient") or m.get("group"))]
+
+    def set_route(self, queue: str, message_id: str, recipient: str, group: str
+                  ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Re-address a pending item (blank clears a field)."""
+        with self._lock:
+            for message in self.messages:
+                if message.get("id") != message_id or message.get("queue") != queue:
+                    continue
+                if message.get("status") != STATUS_PENDING:
+                    return None, "message not pending"
+                _apply_route(message, recipient, group)
+                return dict(message), None
+        return None, "not found"
 
     def live_count(self, queue: str) -> int:
         """Pending plus leased items in one queue (the backpressure gauge)."""
@@ -436,6 +532,9 @@ CREATE TABLE IF NOT EXISTS messages (
     lease_id TEXT NOT NULL DEFAULT '',
     not_before REAL NOT NULL DEFAULT 0,
     dead_at REAL NOT NULL DEFAULT 0,
+    recipient TEXT NOT NULL DEFAULT '',
+    route_group TEXT NOT NULL DEFAULT '',
+    sender TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
@@ -526,7 +625,13 @@ class SqliteJournal:
 _MIGRATIONS = (
     ("not_before", "ALTER TABLE messages ADD COLUMN not_before REAL NOT NULL DEFAULT 0"),
     ("dead_at", "ALTER TABLE messages ADD COLUMN dead_at REAL NOT NULL DEFAULT 0"),
+    ("recipient", "ALTER TABLE messages ADD COLUMN recipient TEXT NOT NULL DEFAULT ''"),
+    ("route_group", "ALTER TABLE messages ADD COLUMN route_group TEXT NOT NULL DEFAULT ''"),
+    ("sender", "ALTER TABLE messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''"),
 )
+# Routing columns copied out of the JSON body when an older database gets them
+# (before 0.3.0 recipient and group were stored in the body but never used).
+_ROUTE_COLUMNS = {"recipient": "recipient", "route_group": "group", "sender": "sender"}
 
 
 class SqliteStore(_QueuePolicy):
@@ -555,9 +660,14 @@ class SqliteStore(_QueuePolicy):
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA_SQL)
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
+            added = []
             for column, ddl in _MIGRATIONS:
                 if column not in columns:
                     self._conn.execute(ddl)
+                    added.append(column)
+            backfill = [c for c in added if c in _ROUTE_COLUMNS]
+            if backfill:
+                self._backfill_columns(backfill)
             self._conn.commit()
         self.journal = SqliteJournal(self._conn, self._lock)
         self.journal.prune(time.time())
@@ -568,6 +678,18 @@ class SqliteStore(_QueuePolicy):
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _backfill_columns(self, columns: List[str]) -> None:
+        rows = self._conn.execute("SELECT seq, body FROM messages").fetchall()
+        for row in rows:
+            try:
+                body = json.loads(row["body"])
+            except ValueError:
+                continue
+            values = [_text(body.get(_ROUTE_COLUMNS[c])) for c in columns]
+            if any(values):
+                sets = ", ".join(f"{c}=?" for c in columns)
+                self._conn.execute(f"UPDATE messages SET {sets} WHERE seq=?", values + [row["seq"]])
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> Dict[str, Any]:
@@ -585,7 +707,8 @@ class SqliteStore(_QueuePolicy):
         """Write a queue item's state back (columns for queries, body for the rest)."""
         self._conn.execute(
             """
-            UPDATE messages SET status=?, leased_by=?, lease_until=?, lease_id=?, not_before=?, dead_at=?, body=?
+            UPDATE messages SET status=?, leased_by=?, lease_until=?, lease_id=?, not_before=?, dead_at=?,
+                recipient=?, route_group=?, body=?
             WHERE id=?
             """,
             (
@@ -595,6 +718,8 @@ class SqliteStore(_QueuePolicy):
                 message.get("lease_id", ""),
                 float(message.get("not_before") or 0),
                 float(message.get("dead_at") or 0),
+                _text(message.get("recipient")),
+                _text(message.get("group")),
                 json.dumps(message, separators=(",", ":")),
                 message["id"],
             ),
@@ -619,8 +744,8 @@ class SqliteStore(_QueuePolicy):
                 """
                 INSERT INTO messages (
                     id, ts, channel, queue, ttl_seconds, status,
-                    leased_by, lease_until, lease_id, not_before, body
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    leased_by, lease_until, lease_id, not_before, recipient, route_group, sender, body
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message["id"],
@@ -633,6 +758,9 @@ class SqliteStore(_QueuePolicy):
                     message.get("lease_until", 0),
                     message.get("lease_id", ""),
                     float(message.get("not_before") or 0),
+                    _text(message.get("recipient")),
+                    _text(message.get("group")),
+                    _text(message.get("sender")),
                     json.dumps(message, separators=(",", ":")),
                 ),
             )
@@ -673,7 +801,7 @@ class SqliteStore(_QueuePolicy):
         self._emit(events)
 
     def list_messages(
-        self, channel: str, since_id: str, include_queue: bool, limit: int
+        self, channel: str, since_id: str, include_queue: bool, limit: int, audience: Optional[Audience] = None
     ) -> List[Dict[str, Any]]:
         where = ["1=1"]
         params: List[Any] = []
@@ -682,6 +810,10 @@ class SqliteStore(_QueuePolicy):
             params.append(channel)
         if not include_queue:
             where.append("queue=''")
+        if audience is not None:
+            route_clause, route_params = _route_sql(audience, include_sent=True)
+            where.append(route_clause)
+            params.extend(route_params)
         clause = " AND ".join(where)
         with self._lock:
             if since_id:
@@ -701,15 +833,17 @@ class SqliteStore(_QueuePolicy):
         return [self._row_to_message(r) for r in reversed(rows)]
 
     def claim_queue(
-        self, queue: str, worker: str, lease_seconds: float, now: float
+        self, queue: str, worker: str, lease_seconds: float, now: float, audience: Optional[Audience] = None
     ) -> Optional[Dict[str, Any]]:
         events: List[Tuple[str, Dict[str, Any]]] = []
         claimed = None
+        route_clause, route_params = _route_sql(audience)
         with self._lock:
             self._expire_leases(now, events, queue)
             row = self._conn.execute(
-                "SELECT * FROM messages WHERE queue=? AND status=? AND not_before <= ? ORDER BY seq ASC LIMIT 1",
-                (queue, STATUS_PENDING, now),
+                "SELECT * FROM messages WHERE queue=? AND status=? AND not_before <= ? AND "
+                f"{route_clause} ORDER BY seq ASC LIMIT 1",
+                [queue, STATUS_PENDING, now] + route_params,
             ).fetchone()
             if row:
                 claimed = self._row_to_message(row)
@@ -793,6 +927,30 @@ class SqliteStore(_QueuePolicy):
                 moved.append(message)
             self._conn.commit()
         return moved
+
+    def list_addressed(self, queue: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM messages WHERE queue<>'' AND status=? AND (recipient<>'' OR route_group<>'')"
+        params: List[Any] = [STATUS_PENDING]
+        if queue is not None:
+            sql += " AND queue=?"
+            params.append(queue)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY seq ASC", params).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def set_route(self, queue: str, message_id: str, recipient: str, group: str
+                  ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        with self._lock:
+            row = self._fetch(message_id)
+            if not row or row["queue"] != queue:
+                return None, "not found"
+            if row["status"] != STATUS_PENDING:
+                return None, "message not pending"
+            message = self._row_to_message(row)
+            _apply_route(message, recipient, group)
+            self._save(message)
+            self._conn.commit()
+        return message, None
 
     def live_count(self, queue: str) -> int:
         with self._lock:
