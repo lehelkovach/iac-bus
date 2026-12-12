@@ -330,6 +330,25 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "orchestration.child.assign"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "message": {
+                "$ref": "#/$defs/OrchestrationChildAssignment"
+              }
+            }
+          }
         }
       ],
       "additionalProperties": true
@@ -358,6 +377,125 @@
         },
         "step": {
           "$ref": "https://iac-bus.local/schemas/orchestration.schema.json#/$defs/StepSpec"
+        },
+        "fan_in": {
+          "type": "object",
+          "description": "For a step that depends on fan-out steps: each one's join, by step id.",
+          "additionalProperties": {
+            "$ref": "#/$defs/FanOutJoin"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "OrchestrationChildAssignment": {
+      "type": "object",
+      "description": "One fan-out child, posted by the bus as an ordinary queue item. Ack it with a result to finish it; a dead letter fails it.",
+      "required": [
+        "job_id",
+        "step_id",
+        "child",
+        "input"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "step": {
+          "type": "object",
+          "description": "The step's id, title, description and metadata (not the other inputs)."
+        },
+        "child": {
+          "type": "object",
+          "required": [
+            "index",
+            "count"
+          ],
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "input": {
+          "description": "This child's entry of fan_out.inputs."
+        }
+      },
+      "additionalProperties": true
+    },
+    "FanOutJoin": {
+      "type": "object",
+      "description": "A fan-out step's barrier: counts, the failed children, and results in input order (null for a child that did not succeed). GET /bus/orchestration/jobs/{id} returns it under fan_out; results are left out with ?results=false.",
+      "required": [
+        "total",
+        "done",
+        "failed",
+        "pending",
+        "min_success",
+        "failed_children"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "done": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "canceled": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Children the step stopped waiting for after it resolved (unclaimed ones were withdrawn)."
+        },
+        "min_success": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "results": {
+          "type": "array"
+        },
+        "failed_children": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "message_id"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message_id": {
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
         }
       },
       "additionalProperties": true
@@ -389,6 +527,10 @@
         },
         "note": {
           "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why a step failed, timed out or was skipped (kept on the step's state)."
         }
       },
       "additionalProperties": true
@@ -441,7 +583,7 @@
           "type": "string"
         },
         "result": {
-          "description": "Optional outcome of the work (string or JSON). For A2A tasks it becomes the task's artifact."
+          "description": "Optional outcome of the work (string or JSON). For A2A tasks it becomes the task's artifact; for a fan-out child it is joined into the step's results (bounded by the step's result_max_bytes, 413 above it)."
         }
       },
       "additionalProperties": false

@@ -35,14 +35,27 @@ says what exists and what does not.
       Both stores (old SQLite files migrated); MCP `assign_work` and
       `BUS_AGENT_GROUPS`; A2A `metadata.recipient/group`; runner `--group`.
       ACL rules beyond per-run grants are not started.
+- [x] Fan-out / fan-in jobs: a step with `fan_out.inputs` (at most
+      `BUS_FANOUT_MAX_CHILDREN`, default 1000) becomes one ordinary queue
+      item per input (routing, priority, retries, dead letters apply); acks
+      carry bounded results (`result_max_bytes`, default 4 KiB, 413 above);
+      the barrier completes the step when no child is out and `min_success`
+      (default all) succeeded, and fails it as soon as that is out of reach
+      (unclaimed children withdrawn, dependents skipped, job `failed`).
+      Dependent steps get the join (`fan_in`); `GET /bus/orchestration/jobs/{id}`
+      shows status and done/failed/pending counts. Both stores; durable on
+      SQLite.
 - [ ] Conversation threads and correlation IDs. Partial: `conversation_id`
       and `reply_to` are carried; no query by thread.
 
 ### M2 - Reliability and storage
 - [x] Durable storage: opt-in SQLite store (`IAC_BUS_STORE=sqlite`,
       `IAC_BUS_DB=<path>`): messages, queue leases, agents, locks with the
-      fencing counter, runs and A2A tasks survive a restart. Orchestration
-      jobs do not. Redis/Postgres not started.
+      fencing counter, runs, A2A tasks and orchestration jobs (step states,
+      fan-out children and their results) survive a restart; a restarted bus
+      resumes running jobs (in-flight children keep their leases, lost ones
+      are re-posted under their own ids, acked ones never come back).
+      Redis/Postgres not started.
 - [x] Dead-letter queues + retry/backoff policies: per-item `attempts` /
       `max_attempts`, nack backoff (`BUS_QUEUE_RETRY_*`, `delay_seconds`),
       lease expiry counts as an attempt, `count_attempt:false` for untried
@@ -84,7 +97,10 @@ says what exists and what does not.
       redelivery, dead letters, lock contention, late-ack refusal, items
       handed to one agent and to a group reaching no one else, idle agents
       long-polling, and urgent items handed out before older low-priority
-      ones).
+      ones), plus a 60-child fan-out job (2 poison children, a crashing
+      agent) on 8 long-polling agents, with the bus killed and restarted on
+      SQLite halfway: every good child done exactly once, the join complete
+      and correct, the job completed after the restart.
 - [ ] Load tests for retention and queue throughput beyond the swarm
       harness and `scripts/bench.py` readings.
 

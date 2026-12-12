@@ -1110,7 +1110,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "ack_work": (
         "Mark a claimed work item as done. Pass result: a short summary of what you did (files changed, "
         "outcome); when the work came from an A2A task it is returned to the requester as the task's "
-        "artifact. Release the locks you took for it as well."
+        "artifact, and for one child of a fan-out job (type orchestration.child.assign) it is joined into "
+        "the job's results (at most 4 KB by default; a larger result is refused and the item stays yours). "
+        "Release the locks you took for it as well."
     ),
     "nack_work": (
         "Hand a claimed work item back to the queue (requeue=true, the default) or drop it "

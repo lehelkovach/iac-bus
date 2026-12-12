@@ -34,8 +34,7 @@ runner `--group`. Swarm harness: lead hands 8 items to one agent, 16 to a
 3-agent group, 1 to an empty group (re-addressed halfway); 0 misrouted,
 all exactly once, both stores. Smoke 21/21.
 
-**Done on branch `iac-longpoll1` (2026-12-12, draft PR into dev, not merged):
-claim long-poll and priority.** `wait_seconds` on `POST /bus/queues/claim`
+**Done on dev (2026-12-12, PR #37): claim long-poll and priority.** `wait_seconds` on `POST /bus/queues/claim`
 (capped at `BUS_WAIT_SECONDS_MAX`) blocks until an item routed to the caller
 turns up (post, nack, redrive, re-address, lease or backoff running out) or
 the wait ends (204). `claim_waiters.py` serves waiters one item each in
@@ -50,16 +49,32 @@ claim calls 8 (long-poll) vs 311-358 (20 ms polling) per 1 s, calls per item
 2.9-3.8 vs 5.5-6.3; 0 urgent items jumped. Fixed a harness zombie race.
 pytest 371 (286 before), smoke 23/23.
 
+**Done on branch `iac-fanout1` (2026-12-12, draft PR into dev, not
+merged): fan-out/fan-in jobs and durable orchestration.** A step with
+`fan_out.inputs` becomes one ordinary queue item per input
+(`orchestration.child.assign`); acks carry bounded results (default 4 KiB,
+413 above); the step completes when no child is out and `min_success`
+(default all) succeeded, fails as soon as that is out of reach (unclaimed
+children withdrawn, dependents skipped). Dependents receive `fan_in`. Failed
+steps now skip their pending dependents in every job. SQLite keeps jobs and
+children (`orchestration_jobs`, `orchestration_children`); ack + result in
+one transaction; a restarted bus reconciles children against the queue and
+resumes. Harness `--scenario fanout --store sqlite --restart`: 60 children
+on 8 agents, SIGKILL halfway, every good child exactly once, join correct,
+job completed. pytest 428 (371 before), smoke 24/24.
+
 **Plan of record:** [`docs/IDENTITY-AND-AUTHORITY.md`](../docs/IDENTITY-AND-AUTHORITY.md)
 (principal → agent → run, grants in Track B). ID1–ID3 shipped in 0.2.0 as
 run tokens, grants and locks with fencing.
 
 **Next rungs (proposed, in order):**
-1. Fan-out/fan-in jobs over the swarm: one job split into N items with a
-   barrier result (orchestration jobs durable on SQLite).
-2. Claim fairness across senders or queues (a sender flooding priority 100
+1. Claim fairness across senders or queues (a sender flooding priority 100
    starves everyone else today), and a claim that long-polls several queues
    at once (the runner splits its wait between queues).
+2. Fan-out follow-ups: plain steps advance only by status messages (an ack
+   of a step's item does not complete it, so a lost plain-step item is not
+   re-posted after a crash); time gates (`not_before_ts`) are only checked
+   when some job event happens; no per-sender quota on jobs.
 
 **Also on branches, unmerged:** `skills/openclaw/iac_bus.py` (extranet
 branch); `claude/iac-bus-benefits-z0qmp6` (forward-paged `since_id`, lost
