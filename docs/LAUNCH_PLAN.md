@@ -46,8 +46,8 @@ common. It is not a general agent framework and should not be pitched as one.
 | Two-session Claude Code guide, Cursor config | done (`docs/MCP_SETUP.md`, `examples/mcp.json`) | |
 | Benchmarks with reproducible commands | done (`docs/BENCHMARKS.md`) | |
 | Real-work evidence | done (`docs/DOGFOOD-2026-11-07.md`, `docs/RUNNER_DEMO.md`) | |
-| CI that runs on pull requests | manual-only (Actions budget spent) | **(owner)**: restore the budget, or move CI to a free runner |
-| A hosted demo bus people can try | exists (HTTPS, OCI) but token-gated; see "Demo" | **(owner)**: decide whether to hand out tokens |
+| CI that runs on pull requests | done without Actions: the dev bus's OCI VM tests `dev`, `master` and same-repo PRs and deploys green `dev` (`docs/CI-ON-OCI.md`, `https://137-131-23-147.sslip.io/ci/`). Not a GitHub check; nothing blocks a merge on it | |
+| A hosted demo bus people can try | exists at a stable URL (`https://137-131-23-147.sslip.io`, reserved IP) but token-gated; see "Demo" | **(owner)**: decide whether to hand out tokens |
 | Release tagged on `master` (`v0.2.0`) | pending the `dev` promotion | |
 | A 90-second demo recording (asciinema or GIF) | not made | |
 

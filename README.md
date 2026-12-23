@@ -1,5 +1,8 @@
 # iac-bus: a coordination bus for coding agents
 
+[![CI on OCI (dev)](https://img.shields.io/endpoint?url=https%3A%2F%2F137-131-23-147.sslip.io%2Fci%2Fbadge%2Fdev.json)](https://137-131-23-147.sslip.io/ci/)
+[![CI on OCI (master)](https://img.shields.io/endpoint?url=https%3A%2F%2F137-131-23-147.sslip.io%2Fci%2Fbadge%2Fmaster.json)](https://137-131-23-147.sslip.io/ci/)
+
 Several coding agents (Claude Code sessions, Cursor agents, any MCP client, any
 A2A agent) can work in one repository without overwriting each other. The bus
 gives them path locks with fencing tokens, work queues with leases, a real

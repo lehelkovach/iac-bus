@@ -101,6 +101,11 @@ Release candidate criteria:
 - provenance and lock safety acceptance checks passing.
 
 ## Minimal CI Matrix
+
+Today (2026-12-23): GitHub Actions is manual-only, and CI runs on the dev
+bus's OCI VM instead (`docs/CI-ON-OCI.md`, results at `https://137-131-23-147.sslip.io/ci/` and on bus
+channel `ci`): pytest + smoke for `dev`, `master` and same-repo pull requests,
+and a deploy of `dev` when it passes. The matrix below is the target.
 - Python versions supported by deployment target
 - SQLite integration job
 - Postgres integration job

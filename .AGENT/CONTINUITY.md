@@ -89,6 +89,17 @@ completed, gate lag 0.001-0.003 s. Mutations caught: no timer poke (job
 never finishes), restore re-posting acked/finished plain items (steps run
 2-3 times). pytest 467 (428 before), smoke 25/25 on both stores.
 
+**Done on dev (2026-12-23, PR #40): CI and CD on OCI.** The dev bus's VM
+(`iac-bus-dev-ci`, **`https://137-131-23-147.sslip.io`**, a reserved IP so the URL survives relaunches)
+tests the heads of `dev` and `master` and every open same-repo PR (pytest +
+smoke; fork PRs skipped) and publishes at `https://137-131-23-147.sslip.io/ci/` and on bus channel `ci`;
+it deploys `dev` to itself when `dev`'s head passes, rolling back if
+`/health` does not report the commit. `scripts/oci_ci.py`,
+`docs/CI-ON-OCI.md`, `oci_launch_bus_vm.py --ci --reserved-ip`. Check the
+`/ci/` page (or `read_messages(channel="ci")`) before merging: it is not a
+GitHub check and blocks nothing. The previous dev VM (`129.146.109.36`) is
+stopped, not terminated.
+
 **Plan of record:** [`docs/IDENTITY-AND-AUTHORITY.md`](../docs/IDENTITY-AND-AUTHORITY.md)
 (principal → agent → run, grants in Track B). ID1–ID3 shipped in 0.2.0 as
 run tokens, grants and locks with fencing.
