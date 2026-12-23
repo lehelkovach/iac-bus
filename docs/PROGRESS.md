@@ -33,6 +33,20 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
 
+### CI and CD on OCI (2026-12-23, PR #40)
+
+- GitHub Actions is manual-only (budget spent) and runner registration is
+  refused through the session proxy, so the dev bus's VM tests and deploys:
+  `scripts/oci_ci.py`, `docs/CI-ON-OCI.md`. An unprivileged `ci` user tests
+  the heads of `dev` and `master` and every open same-repo pull request
+  (fork PRs skipped), pytest + smoke per commit, results at `https://137-131-23-147.sslip.io/ci/` and on
+  bus channel `ci`; root deploys `dev` when its head passes and rolls back
+  if `/health` does not report the new commit.
+- First runs on the VM: `dev` `09a7dd7` 482 passed, smoke 25/25, 185 s;
+  `master` `9fb4405` 200 passed, smoke 20/20, 27 s.
+- `oci_launch_bus_vm.py --ci --reserved-ip NAME`; the reserved IP keeps the
+  host name, the badges and agents' `BUS_URL` stable across relaunches.
+
 ### Restart-safe plain steps and time gates (2026-12-12, branch `iac-restart2`, draft PR into `dev`)
 
 - A plain step's queue item has an id derived from the job and the step;
@@ -231,11 +245,13 @@ its own branch and PR to `dev`, stacked on the previous phase.
 
 ### OCI deploy and Claude trials (2026-11-03)
 
-- `iac-bus-coord-dev-https-2` (`https://129-146-109-36.sslip.io`) runs `dev`
-  (0.2.0 content) behind Caddy with Let's Encrypt and the SQLite store,
-  deployed through the OCI API with `scripts/oci_launch_bus_vm.py --https`;
-  ports 80/443 open through a VM-only NSG. Smoke 20/20 from a cloud agent
-  over HTTPS. The first HTTPS VM (`129.146.105.237`) is terminated. The production VM `iac-bus-6c58` is unchanged.
+- The dev bus now lives at **`https://137-131-23-147.sslip.io`** (VM `iac-bus-dev-ci`, reserved IP, so
+  the URL survives relaunches): Caddy with Let's Encrypt, the SQLite store,
+  and since 2026-12-23 CI and CD on the same VM (see "CI and CD on OCI"
+  below). Deployed through the OCI API with `scripts/oci_launch_bus_vm.py`;
+  ports 80/443 open through a VM-only NSG. The VM before it
+  (`129.146.109.36`) is stopped; the ones before that are terminated. The
+  production VM `iac-bus-6c58` is unchanged.
   Details and the HTTPS blocker: `docs/OCI-LIVE.md`.
 - `scripts/claude_agents_trial.py` runs real `claude -p` sessions through the
   MCP adapter. Prompts never mention the bus. First run (local bus, Sonnet):

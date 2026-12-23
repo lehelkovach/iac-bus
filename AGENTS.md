@@ -70,7 +70,7 @@ Do **not** block the human on long dogfood loops; background them and report evi
 | Progress / ladder | `docs/PROGRESS.md` |
 | HTTP API / env | `README.md`, `DOCUMENTATION.md` |
 | Live OCI + DNS | `docs/OCI-LIVE.md` |
-| Tests / gates | `docs/TESTING_STRATEGY.md` |
+| Tests / gates | `docs/TESTING_STRATEGY.md`; CI results for every `dev`/`master`/PR commit: `docs/CI-ON-OCI.md` |
 | Task queue | `docs/AGENT_TASKS.md` |
 | Protocol | `docs/ACP_PROTOCOL_V2.md`, `docs/ACP_DEV_PLAN.md` |
 
