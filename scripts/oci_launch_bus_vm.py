@@ -12,6 +12,18 @@ reference instance, by default the existing bus VM (IAC_BUS_INSTANCE_OCID).
 
   python scripts/oci_launch_bus_vm.py --branch dev --name iac-bus-dev-2
   python scripts/oci_launch_bus_vm.py --branch dev --https --nsg-id ocid1.networksecuritygroup...
+  python scripts/oci_launch_bus_vm.py --branch dev --https --ci --reserved-ip iac-bus-dev --nsg-id ...
+
+--ci also runs CI and CD on the VM (scripts/oci_ci.py, docs/CI-ON-OCI.md):
+an unprivileged `ci` user tests dev, master and same-repo pull requests and
+publishes results at /ci/; root posts them to the bus channel `ci` and
+deploys dev to this bus when its head passes.
+
+--reserved-ip NAME gives the VM a reserved public IP with that display name,
+created on first use and moved to each new VM, so the URL stays the same
+across relaunches. The VM launches without an ephemeral IP and waits for the
+reserved one before it bootstraps. Moving it takes the old VM off the
+internet; stop or terminate the old VM afterwards.
 
 --https puts Caddy in front with a Let's Encrypt certificate for
 <ip-with-dashes>.sslip.io and binds the bus to 127.0.0.1. Let's Encrypt must
@@ -41,13 +53,6 @@ import time
 from pathlib import Path
 from typing import Dict, List
 
-try:
-    import oci
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ed25519
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit("Needs: pip install oci cryptography") from exc
-
 REPO_URL = "https://github.com/lehelkovach/iac-bus.git"
 
 
@@ -59,7 +64,16 @@ def _env(*names: str) -> str:
     raise SystemExit(f"Missing environment variable: one of {', '.join(names)}")
 
 
+def _oci():
+    try:
+        import oci
+    except ImportError as exc:  # pragma: no cover
+        raise SystemExit("Needs: pip install oci cryptography") from exc
+    return oci
+
+
 def oci_config() -> Dict[str, str]:
+    oci = _oci()
     cfg = {
         "tenancy": _env("OCI_TENANCY_OCID", "OCI_TENANCY_ID"),
         "user": _env("OCI_USER_OCID", "OCI_USER_ID"),
@@ -71,8 +85,26 @@ def oci_config() -> Dict[str, str]:
     return cfg
 
 
-def cloud_init(branch: str, port: int, token: str, https: bool, store: str = "sqlite") -> str:
+CI_SETUP = r"""
+useradd --system --create-home --home-dir /var/lib/iac-bus-ci --shell /usr/sbin/nologin ci || true
+chmod 755 /var/lib/iac-bus-ci
+install -d -o ci -g ci -m 755 /var/lib/iac-bus-ci/public
+install -d -m 755 /opt/iac-bus-ci
+install -m 0755 $APP/scripts/oci_ci.py /opt/iac-bus-ci/oci_ci.py
+install -m 0644 $APP/systemd/iac-bus-ci.service $APP/systemd/iac-bus-ci-publish.service $APP/systemd/iac-bus-ci-publish.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now iac-bus-ci.service iac-bus-ci-publish.timer
+say "ci started"
+"""
+
+
+def cloud_init(branch: str, port: int, token: str, https: bool, store: str = "sqlite", ci: bool = False,
+               reserved_ip: str = "") -> str:
     bind = "127.0.0.1" if https else "0.0.0.0"
+    site = ("    handle_path /ci/* {\n        root * /var/lib/iac-bus-ci/public\n        file_server\n"
+            "        header Cache-Control no-store\n    }\n    redir /ci /ci/\n"
+            "    handle {\n        reverse_proxy 127.0.0.1:__PORT__\n    }") if ci else \
+        "    reverse_proxy 127.0.0.1:__PORT__"
     caddy = ""
     if https:
         caddy = r"""
@@ -82,7 +114,7 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/
 apt-get update -y && apt-get install -y caddy
 cat > /etc/caddy/Caddyfile <<CADDY
 $HOST {
-    reverse_proxy 127.0.0.1:__PORT__
+__SITE__
 }
 CADDY
 iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT
@@ -91,19 +123,27 @@ netfilter-persistent save
 systemctl restart caddy
 for i in $(seq 1 60); do curl -fsS "https://$HOST/health" >/dev/null && break; sleep 3; done
 say "https https://$HOST $(curl -sS -m 5 https://$HOST/health || echo NOT-YET)"
-""".replace("__PORT__", str(port))
+""".replace("__SITE__", site).replace("__PORT__", str(port))
     open_port = "" if https else f"iptables -I INPUT 1 -p tcp --dport {port} -j ACCEPT\nnetfilter-persistent save\n"
     # With --https the public URL (for the A2A Agent Card) is known before the env file is written.
     discover = ("PUBLIC_IP=$(curl -fsS -m 10 https://api.ipify.org || curl -fsS -m 10 https://ifconfig.me)\n"
                 'HOST="$(echo "$PUBLIC_IP" | tr . -).sslip.io"\n'
                 'PUBLIC_URL="https://$HOST"\n') if https else 'PUBLIC_URL=""\n'
+    if https and reserved_ip:
+        discover = (f'PUBLIC_IP={reserved_ip}\n'
+                    f'HOST={reserved_ip.replace(".", "-")}.sslip.io\n'
+                    'PUBLIC_URL="https://$HOST"\n')
+    # With a reserved IP the VM has no internet until the launcher attaches it.
+    wait_egress = ("" if not reserved_ip else
+                   f'for i in $(seq 1 120); do [ "$(curl -fsS -m 5 https://api.ipify.org || true)" = "{reserved_ip}" ] && break; sleep 5; done\n'
+                   f'say "egress $(curl -fsS -m 5 https://api.ipify.org || echo NONE)"\n')
 
     return f"""#!/bin/bash
 set -euxo pipefail
 exec > >(tee /var/log/iac-bus-bootstrap.log) 2>&1
 say() {{ echo "IAC_BUS_BOOTSTRAP $*" > /dev/console; }}
 say "start $(date -u +%FT%TZ)"
-export DEBIAN_FRONTEND=noninteractive
+{wait_egress}export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y python3-venv python3-pip git curl netfilter-persistent
 APP=/opt/iac-bus
@@ -136,12 +176,25 @@ install -m 0644 $APP/systemd/iac-bus.service /etc/systemd/system/iac-bus.service
 systemctl enable --now iac-bus.service
 for i in $(seq 1 30); do curl -fsS http://127.0.0.1:{port}/health && break; sleep 1; done
 say "health $(curl -sS -m 5 http://127.0.0.1:{port}/health || echo FAIL)"
-{caddy}
+{caddy}{CI_SETUP if ci else ""}
 say "done $(date -u +%FT%TZ)"
 """
 
 
-def console_markers(compute: "oci.core.ComputeClient", instance_id: str) -> List[str]:
+def reserved_public_ip(net, compartment_id: str, name: str):
+    """The region's reserved public IP with this display name, created if there is none."""
+    oci = _oci()
+    for ip in oci.pagination.list_call_get_all_results(net.list_public_ips, scope="REGION",
+                                                       compartment_id=compartment_id, lifetime="RESERVED").data:
+        if ip.display_name == name and ip.lifecycle_state not in ("TERMINATING", "TERMINATED"):
+            return ip
+    return net.create_public_ip(oci.core.models.CreatePublicIpDetails(
+        compartment_id=compartment_id, lifetime="RESERVED", display_name=name,
+        freeform_tags={"created-by": "oci_launch_bus_vm.py"})).data
+
+
+def console_markers(compute, instance_id: str) -> List[str]:
+    oci = _oci()
     hist = compute.capture_console_history(oci.core.models.CaptureConsoleHistoryDetails(instance_id=instance_id)).data
     for _ in range(20):
         if compute.get_console_history(hist.id).data.lifecycle_state == "SUCCEEDED":
@@ -166,11 +219,19 @@ def main() -> int:
     ap.add_argument("--nsg-id", action="append", default=[], help="NSG(s) to attach to the VNIC")
     ap.add_argument("--store", choices=["sqlite", "memory"], default="sqlite",
                     help="bus store; sqlite keeps messages, locks, runs and A2A tasks across restarts")
+    ap.add_argument("--ci", action="store_true", help="also run CI and CD on the VM (needs --https)")
+    ap.add_argument("--reserved-ip", default="", metavar="NAME",
+                    help="attach the reserved public IP with this display name (created if missing)")
     ap.add_argument("--secrets-dir", default="")
     ap.add_argument("--wait", type=int, default=600, help="seconds to wait for the bootstrap to finish")
     args = ap.parse_args()
     if not args.ref_instance:
         raise SystemExit("--ref-instance (or IAC_BUS_INSTANCE_OCID) is required")
+    if args.ci and not args.https:
+        raise SystemExit("--ci publishes results through Caddy; add --https")
+    oci = _oci()
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
 
     cfg = oci_config()
     compute = oci.core.ComputeClient(cfg)
@@ -178,6 +239,11 @@ def main() -> int:
     ref = compute.get_instance(args.ref_instance).data
     att = compute.list_vnic_attachments(compartment_id=ref.compartment_id, instance_id=ref.id).data[0]
     subnet_id = net.get_vnic(att.vnic_id).data.subnet_id
+
+    reserved = None
+    if args.reserved_ip:
+        reserved = reserved_public_ip(net, ref.compartment_id, args.reserved_ip)
+        print(f"reserved public IP {args.reserved_ip}: {reserved.ip_address}", flush=True)
 
     out = Path(args.secrets_dir or f".oci-vm/{args.name}")
     out.mkdir(parents=True, exist_ok=True)
@@ -197,18 +263,37 @@ def main() -> int:
         shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=args.ocpus, memory_in_gbs=args.memory_gbs)
         if args.shape.endswith(".Flex") else None,
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=ref.source_details.image_id),
-        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True,
+        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=reserved is None,
                                                               nsg_ids=args.nsg_id or None),
         metadata={"ssh_authorized_keys": f"{pub} {args.name}",
-                  "user_data": base64.b64encode(cloud_init(args.branch, args.port, token, args.https, args.store).encode()).decode()},
+                  "user_data": base64.b64encode(cloud_init(
+                      args.branch, args.port, token, args.https, args.store, ci=args.ci,
+                      reserved_ip=reserved.ip_address if reserved else "").encode()).decode()},
         freeform_tags={"created-by": "oci_launch_bus_vm.py", "branch": args.branch},
     )
     inst = compute.launch_instance(details).data
     print(f"launched {args.name}; waiting for RUNNING", flush=True)
     inst = oci.wait_until(compute, compute.get_instance(inst.id), "lifecycle_state", "RUNNING", max_wait_seconds=600).data
-    vnic = net.get_vnic(compute.list_vnic_attachments(compartment_id=inst.compartment_id, instance_id=inst.id).data[0].vnic_id).data
+    vnic_id = None
+    for _ in range(60):
+        atts = compute.list_vnic_attachments(compartment_id=inst.compartment_id, instance_id=inst.id).data
+        if atts and atts[0].lifecycle_state == "ATTACHED":
+            vnic_id = atts[0].vnic_id
+            break
+        time.sleep(5)
+    if reserved is not None:
+        private = net.list_private_ips(vnic_id=vnic_id).data
+        primary = next(p for p in private if p.is_primary)
+        net.update_public_ip(reserved.id, oci.core.models.UpdatePublicIpDetails(private_ip_id=primary.id))
+        for _ in range(30):
+            if net.get_public_ip(reserved.id).data.lifecycle_state == "ASSIGNED":
+                break
+            time.sleep(2)
+        print(f"attached {reserved.ip_address} to {args.name}", flush=True)
+    vnic = net.get_vnic(vnic_id).data
     info = {"instance_id": inst.id, "name": args.name, "public_ip": vnic.public_ip, "private_ip": vnic.private_ip,
-            "branch": args.branch, "port": args.port, "https": args.https}
+            "branch": args.branch, "port": args.port, "https": args.https, "ci": args.ci,
+            "reserved_ip": args.reserved_ip}
     (out / "instance.json").write_text(json.dumps(info, indent=2))
     print(f"running: public {vnic.public_ip}, private {vnic.private_ip}; waiting for bootstrap", flush=True)
 

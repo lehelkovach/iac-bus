@@ -1,0 +1,8 @@
+[Unit]
+Description=iac-bus CI publisher (posts results to the bus, deploys green dev)
+Documentation=https://github.com/lehelkovach/iac-bus/blob/dev/docs/CI-ON-OCI.md
+After=iac-bus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/iac-bus-ci/oci_ci.py publish --work /var/lib/iac-bus-ci
