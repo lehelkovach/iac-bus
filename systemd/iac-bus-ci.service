@@ -1,0 +1,30 @@
+[Unit]
+Description=iac-bus CI poller (tests dev, master and same-repo pull requests)
+Documentation=https://github.com/lehelkovach/iac-bus/blob/dev/docs/CI-ON-OCI.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ci
+Group=ci
+WorkingDirectory=/var/lib/iac-bus-ci
+ExecStart=/usr/bin/python3 /opt/iac-bus-ci/oci_ci.py poll --work /var/lib/iac-bus-ci --interval 120
+Restart=always
+RestartSec=30
+# The bus comes first: tests only get the CPU the bus is not using.
+Nice=15
+CPUWeight=20
+IOWeight=20
+MemoryMax=3G
+TasksMax=512
+# No access to the bus's secrets or data.
+InaccessiblePaths=/etc/iac-bus /var/lib/iac-bus
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/iac-bus-ci
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
