@@ -91,3 +91,51 @@ def test_deadline_timeout():
     assert timed_out == ["a"]
     assert state.step_states["a"].status == StepStatus.TIMED_OUT
     assert job_is_complete(job, state)
+
+
+def test_next_gate_is_the_earliest_time_a_pending_step_can_change():
+    from orchestration import next_gate
+
+    job = JobSpec(
+        job_id="job-gates",
+        name="gates",
+        steps=[
+            StepSpec(step_id="a"),
+            StepSpec(step_id="later", not_before_ts=500),
+            StepSpec(step_id="b", depends_on=[Dependency(step_id="a", min_delay_seconds=60)]),
+            StepSpec(step_id="due", deadline_ts=400),
+        ],
+    )
+    state = build_job_state(job, now=100)
+    assert next_gate(job, state, now=100) == 400 + 0.001  # the deadline passes first
+    mark_step_completed(state, "a", now=110)
+    assert next_gate(job, state, now=120) == 170  # a's completion + b's delay
+    # a step already handed out waits for no gate of its own (only its deadline)
+    assert next_gate(job, state, now=120, dispatched={"b"}) == 400 + 0.001
+    # past gates are not gates: nothing left to wake for at 600 but nothing
+    assert next_gate(job, state, now=600) is None
+
+
+def test_next_gate_ignores_finished_steps():
+    from orchestration import next_gate
+
+    job = JobSpec(job_id="j", name=None, steps=[StepSpec(step_id="a", not_before_ts=200, deadline_ts=300)])
+    state = build_job_state(job, now=100)
+    assert next_gate(job, state, now=100) == 200
+    mark_step_completed(state, "a", now=150)
+    assert next_gate(job, state, now=150) is None
+
+
+def test_timed_out_dependencies_are_skipped_in_the_same_pass():
+    from orchestration import advance
+
+    job = JobSpec(
+        job_id="j",
+        name=None,
+        steps=[StepSpec(step_id="a", deadline_ts=150), StepSpec(step_id="b", depends_on=[Dependency(step_id="a")])],
+    )
+    state = build_job_state(job, now=100)
+    ready = advance(job, state, now=200)
+    assert ready == []
+    assert state.get_state("a").status == StepStatus.TIMED_OUT
+    assert state.get_state("b").status == StepStatus.SKIPPED

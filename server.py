@@ -78,23 +78,42 @@ from a2a_interop import (
 )
 from runs import looks_like_run_token
 from orchestration import (
+    CHILD_DONE,
+    CHILD_FAILED,
+    CHILD_PENDING,
+    FAN_OUT_MAX_CHILDREN,
+    ChildState,
+    FanOutState,
     JobSpec,
+    StepState,
     StepStatus,
+    advance,
     build_job_state,
     get_ready_steps,
+    job_summary,
+    json_size,
     mark_step_completed,
     mark_step_failed,
     mark_step_running,
     mark_step_skipped,
+    next_gate,
     validate_job_spec,
 )
+from claim_waiters import ClaimWaiters, Waiter
+from job_timer import DEFAULT_MAX_WAIT_SECONDS as JOB_TIMER_DEFAULT_MAX_WAIT, DueTimer
 from store import (
     BACKENDS,
     DEFAULT_DB_PATH,
+    DEFAULT_DEAD_LETTER_RETENTION_SECONDS,
+    PRIORITY_MAX,
+    PRIORITY_MIN,
+    STATUS_DEAD,
     STATUS_LEASED,
     STATUS_PENDING,
     STATUS_PUBLISHED,
+    Audience,
     create_store,
+    routed_to,
 )
 
 app = Flask(__name__)
@@ -112,7 +131,32 @@ BUS_API_TOKEN = os.environ.get("BUS_API_TOKEN", "")
 BUS_MAX_MESSAGES = int(os.environ.get("BUS_MAX_MESSAGES", "500"))
 BUS_RETENTION_SECONDS = int(os.environ.get("BUS_RETENTION_SECONDS", "3600"))
 BUS_QUEUE_LEASE_SECONDS = int(os.environ.get("BUS_QUEUE_LEASE_SECONDS", "60"))
+# Cap on every long-poll: message reads, lock acquires and claims.
 BUS_WAIT_SECONDS_MAX = int(os.environ.get("BUS_WAIT_SECONDS_MAX", "30"))
+# A long-polling claim re-checks its queue at least this often, even when no
+# lease or retry backoff is due (a safety net; wake-ups are event-driven).
+BUS_CLAIM_WAIT_TICK_SECONDS = float(os.environ.get("BUS_CLAIM_WAIT_TICK_SECONDS", "1"))
+# The orchestration timer (job_timer.py) sleeps until the next time gate, at
+# most this long at a time.
+BUS_JOB_TIMER_MAX_WAIT_SECONDS = float(
+    os.environ.get("BUS_JOB_TIMER_MAX_WAIT_SECONDS", str(JOB_TIMER_DEFAULT_MAX_WAIT)))
+# Queue reliability: every delivery is an attempt; a nack or an expired lease
+# fails it. At BUS_QUEUE_MAX_ATTEMPTS (0 = no limit) the item is dead-lettered.
+# A nack retries after BUS_QUEUE_RETRY_BASE_SECONDS * 2^(attempts-1), capped
+# at BUS_QUEUE_RETRY_MAX_SECONDS (base 0 = retry at once, the old behaviour).
+BUS_QUEUE_MAX_ATTEMPTS = int(os.environ.get("BUS_QUEUE_MAX_ATTEMPTS", "10"))
+BUS_QUEUE_RETRY_BASE_SECONDS = float(os.environ.get("BUS_QUEUE_RETRY_BASE_SECONDS", "0"))
+BUS_QUEUE_RETRY_MAX_SECONDS = float(os.environ.get("BUS_QUEUE_RETRY_MAX_SECONDS", "300"))
+# Queued work is never evicted by BUS_MAX_MESSAGES; past this many pending +
+# leased items in one queue, new work is refused with 429 instead.
+BUS_QUEUE_MAX_ITEMS = int(os.environ.get("BUS_QUEUE_MAX_ITEMS", "10000"))
+BUS_DEAD_LETTER_RETENTION_SECONDS = float(
+    os.environ.get("BUS_DEAD_LETTER_RETENTION_SECONDS", str(DEFAULT_DEAD_LETTER_RETENTION_SECONDS)))
+QUEUE_EVENTS_CHANNEL = "queues"
+# Fan-out: most children one step may split into (also bounded by the queue cap).
+BUS_FANOUT_MAX_CHILDREN = max(1, int(os.environ.get("BUS_FANOUT_MAX_CHILDREN", str(FAN_OUT_MAX_CHILDREN))))
+if BUS_QUEUE_MAX_ITEMS > 0:
+    BUS_FANOUT_MAX_CHILDREN = min(BUS_FANOUT_MAX_CHILDREN, BUS_QUEUE_MAX_ITEMS)
 BUS_LOCK_TTL_DEFAULT_SECONDS = float(os.environ.get("BUS_LOCK_TTL_DEFAULT_SECONDS", "300"))
 BUS_LOCK_TTL_MAX_SECONDS = float(os.environ.get("BUS_LOCK_TTL_MAX_SECONDS", "3600"))
 BUS_RUN_TTL_DEFAULT_SECONDS = float(os.environ.get("BUS_RUN_TTL_DEFAULT_SECONDS", "3600"))
@@ -127,6 +171,11 @@ BUS_A2A_NAME = os.environ.get("BUS_A2A_NAME", "iac-bus").strip() or "iac-bus"
 BUS_A2A_ORG = os.environ.get("BUS_A2A_ORG", "").strip()
 BUS_A2A_ALLOW_HOSTS = [h for h in os.environ.get("BUS_A2A_ALLOW_HOSTS", "").split(",") if h.strip()]
 GRANT_KEYS = ("skills", "queues", "channels", "lock_paths")
+# Directed routing: a run may belong to at most this many groups.
+MAX_GROUPS_PER_RUN = 32
+# A recipient is an agent's handle, or one run's actor ("handle#abc123").
+_RECIPIENT_RE = re.compile(r"^[A-Za-z0-9._:@/+-]{1,128}(#[A-Za-z0-9]{1,32})?$")
+_GROUP_RE = re.compile(r"^[A-Za-z0-9._:@/+-]{1,128}$")
 LOCK_EVENTS_CHANNEL = "locks"
 LOCK_REASON_MAX_CHARS = 500
 BUS_VERSION = os.environ.get("BUS_VERSION") or get_version()
@@ -144,11 +193,24 @@ if IAC_BUS_STORE not in BACKENDS:
 _bus_messages = []
 _agents = {}
 _store = create_store(IAC_BUS_STORE, IAC_BUS_DB, messages=_bus_messages, agents=_agents)
+_store.retry_base_seconds = BUS_QUEUE_RETRY_BASE_SECONDS
+_store.retry_max_seconds = BUS_QUEUE_RETRY_MAX_SECONDS
+_store.dead_retention_seconds = BUS_DEAD_LETTER_RETENTION_SECONDS
 _bus_new_message = threading.Event()
 
-# Orchestration state (in-memory in both backends)
+# Orchestration state. The bus's job table is authoritative; with the SQLite
+# store every change is also written to _store.jobs and reloaded at startup
+# (_restore_jobs). Re-entrant: a dead-letter hook can run inside a store call.
+# Never post a message (claim waiters) while holding it.
 _jobs = {}
-_jobs_lock = threading.Lock()
+_jobs_lock = threading.RLock()
+# Fan-out child item id -> (job_id, step_id, index). Ids are derived from the
+# job's nonce, so a restarted bus can re-post a lost child under the same id.
+_child_index = {}
+_CHILD_ID_NAMESPACE = uuid.UUID("6f1c3b8e-5d0a-4c55-9a51-2b7f0c1d9e47")
+# Plain step item id -> (job_id, step_id). Derived the same way (``step:``
+# prefix), so a restarted bus can tell a lost step item from an acked one.
+_step_index = {}
 
 _STARTED_AT = time.time()
 
@@ -162,8 +224,23 @@ _metrics = {
     "queue_acks": 0,
     "queue_nacks": 0,
     "queue_renews": 0,
+    "queue_lease_expiries": 0,
+    "queue_dead_lettered": 0,
+    "queue_redriven": 0,
+    "queue_full_refusals": 0,
+    "queue_claim_requests": 0,
+    "queue_claim_waits": 0,
+    "queue_claim_wait_timeouts": 0,
+    "queue_claim_handoffs": 0,
     "orchestration_jobs": 0,
     "orchestration_dispatches": 0,
+    "orchestration_children_posted": 0,
+    "orchestration_children_done": 0,
+    "orchestration_children_failed": 0,
+    "orchestration_jobs_restored": 0,
+    "orchestration_steps_reposted": 0,
+    "orchestration_steps_dead_lettered": 0,
+    "orchestration_timer_dispatches": 0,
     "locks_acquired": 0,
     "lock_conflicts": 0,
     "locks_renewed": 0,
@@ -295,6 +372,103 @@ def _forbidden(what, value):
     return jsonify({"error": "forbidden", "reason": f"this run's grants do not allow {what} {value!r}"}), 403
 
 
+# ---------------------------------------------------------------------------
+# Directed routing: recipient / group on messages and queue items
+# ---------------------------------------------------------------------------
+
+
+def _audience(for_claim):
+    """Who the caller is for routing, from its run token only.
+
+    A run is its actor, its handle and the groups it was registered with. A
+    shared-token (or open-bus) caller names itself, so it is nobody in
+    particular: it may claim unaddressed work only (``Audience()``), and it
+    reads everything (``None``: the operator's view; the shared token can
+    mint a run with any handle anyway).
+    """
+    run = getattr(g, "run", None)
+    if run:
+        return Audience(actor=run["actor"], handle=run["handle"], groups=tuple(run.get("groups") or ()))
+    return Audience() if for_claim else None
+
+
+def _normalize_route(data, errors):
+    """``recipient`` and ``group`` from a request body: stripped, blank -> None."""
+    route = {}
+    for key, pattern, what in (("recipient", _RECIPIENT_RE, "an agent handle or a run actor (handle#run)"),
+                               ("group", _GROUP_RE, "a group name of letters, digits and ._:@/+-")):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{key} must be string")
+            value = None
+        value = (value or "").strip() or None
+        if value is not None and not pattern.match(value):
+            errors.append(f"{key} must be {what}")
+        route[key] = value
+    return route["recipient"], route["group"]
+
+
+def _normalize_groups(raw, errors):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        errors.append("groups must be a list of strings")
+        return []
+    if len(raw) > MAX_GROUPS_PER_RUN:
+        errors.append(f"groups: at most {MAX_GROUPS_PER_RUN}")
+    groups = []
+    for value in raw:
+        value = value.strip()
+        if not _GROUP_RE.match(value):
+            errors.append(f"groups: {value!r} must be 1-128 chars of letters, digits and ._:@/+- (no '#')")
+        elif value not in groups:
+            groups.append(value)
+    return groups
+
+
+def _run_may_claim(run, queue):
+    grants = run.get("grants")
+    if grants is None:
+        return True
+    return any(fnmatch.fnmatchcase(queue, pattern) for pattern in grants.get("queues") or [])
+
+
+def _live_audiences(queue, runs=None):
+    """Active runs that could claim from ``queue`` right now."""
+    runs = _store.runs.list(active_only=True) if runs is None else runs
+    return [Audience(actor=r["actor"], handle=r["handle"], groups=tuple(r.get("groups") or ()))
+            for r in runs if _run_may_claim(r, queue)]
+
+
+def _routable(message, runs=None):
+    """An unaddressed item is always routable; an addressed one needs a live member."""
+    if not (message.get("recipient") or message.get("group")):
+        return True
+    return any(routed_to(message, a) for a in _live_audiences(message.get("queue") or "", runs))
+
+
+def _unroutable_reason(message):
+    recipient, group = message.get("recipient"), message.get("group")
+    who = f"agent {recipient!r}" if recipient and "#" not in recipient else f"run {recipient!r}" if recipient else ""
+    if who and group:
+        return f"no live {who} in group {group!r} may claim from {message.get('queue')!r}"
+    if who:
+        return f"no live {who} may claim from {message.get('queue')!r}"
+    return f"no live run in group {group!r} may claim from {message.get('queue')!r}"
+
+
+def _unroutable(queue=None, limit=None):
+    """Pending addressed items that no live run can claim (oldest first)."""
+    runs = _store.runs.list(active_only=True)
+    found = []
+    for message in _store.list_addressed(queue):
+        if not _routable(message, runs):
+            found.append(dict(message, unroutable_reason=_unroutable_reason(message)))
+            if limit is not None and len(found) >= limit:
+                break
+    return found
+
+
 def _normalize_grants(raw, errors):
     """Validate a grants object: lists of fnmatch patterns per kind, deny by default."""
     if raw is None:
@@ -391,12 +565,7 @@ def _normalize_message_payload(data):
     reply_to = data.get("reply_to")
     if reply_to is not None and not isinstance(reply_to, str):
         errors.append("reply_to must be string")
-    recipient = data.get("recipient")
-    if recipient is not None and not isinstance(recipient, str):
-        errors.append("recipient must be string")
-    group = data.get("group")
-    if group is not None and not isinstance(group, str):
-        errors.append("group must be string")
+    recipient, group = _normalize_route(data, errors)
     queue = data.get("queue", "")
     if queue is None:
         queue = ""
@@ -405,8 +574,12 @@ def _normalize_message_payload(data):
     if isinstance(queue, str):
         queue = queue.strip()
     priority = data.get("priority", 0)
-    if not isinstance(priority, int):
+    if priority is None:
+        priority = 0
+    if isinstance(priority, bool) or not isinstance(priority, int):
         errors.append("priority must be integer")
+    elif not PRIORITY_MIN <= priority <= PRIORITY_MAX:
+        errors.append(f"priority must be between {PRIORITY_MIN} and {PRIORITY_MAX}")
     headers = data.get("headers")
     if headers is not None and not isinstance(headers, dict):
         errors.append("headers must be object")
@@ -416,6 +589,11 @@ def _normalize_message_payload(data):
             errors.append("ttl_seconds must be number")
         elif ttl_seconds <= 0:
             errors.append("ttl_seconds must be > 0")
+    max_attempts = data.get("max_attempts")
+    if max_attempts is not None and (
+        not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1
+    ):
+        errors.append("max_attempts must be an integer >= 1")
 
     payload = {
         "protocol": protocol,
@@ -431,47 +609,235 @@ def _normalize_message_payload(data):
         "priority": priority,
         "headers": headers,
         "ttl_seconds": ttl_seconds,
+        "max_attempts": max_attempts,
     }
     return payload, errors
 
 
-def _build_assignment_payload(job, step):
+def _route_of(step):
+    """``metadata.recipient`` / ``metadata.group`` on a step address its items (directed routing)."""
+    meta = step.metadata if isinstance(step.metadata, dict) else {}
+    return {key: meta[key].strip() for key in ("recipient", "group")
+            if isinstance(meta.get(key), str) and meta[key].strip()}
+
+
+def _step_priority(step):
+    return max(PRIORITY_MIN, min(int(step.priority or 0), PRIORITY_MAX))
+
+
+def _build_assignment_payload(job, step, job_entry=None, message_id=None):
+    """A ready step as a queue item (under ``message_id``, the step's derived
+    id). A step that depends on fan-out steps gets their joins under
+    ``fan_in`` (results in input order, failed children)."""
+    message = {"job_id": job.job_id, "step": step.to_dict()}
+    fans = (job_entry or {}).get("fanout") or {}
+    fan_in = {dep.step_id: fans[dep.step_id].join() for dep in step.depends_on if dep.step_id in fans}
+    if fan_in:
+        message["fan_in"] = fan_in
+    payload = {"id": message_id} if message_id else {}
     return {
+        **payload,
+        **_route_of(step),
         "protocol": "iac-bus/1.1",
         "channel": "orchestration",
         "sender": "orchestrator",
-        "message": {
-            "job_id": job.job_id,
-            "step": step.to_dict(),
-        },
+        "message": message,
         "type": "orchestration.step.assign",
         "queue": step.queue or "orchestration",
-        "priority": step.priority,
+        "priority": _step_priority(step),
     }
 
 
-def _dispatch_ready_steps_locked(job_entry, now=None):
-    ready = get_ready_steps(job_entry["spec"], job_entry["state"], now)
+def _child_message_id(nonce, step_id, index):
+    return uuid.uuid5(_CHILD_ID_NAMESPACE, f"{nonce}/{step_id}/{index}").hex
+
+
+def _step_message_id(nonce, step_id):
+    """A plain step's item id (the nonce is hex, so it never meets a child's)."""
+    return uuid.uuid5(_CHILD_ID_NAMESPACE, f"step:{nonce}/{step_id}").hex
+
+
+def _step_item_payload(job_entry, step_id):
+    """A plain step's item, built again from the job (a restore re-posts it under its id)."""
+    spec = job_entry["spec"]
+    return _build_assignment_payload(spec, spec.step_map()[step_id], job_entry,
+                                     message_id=job_entry["items"][step_id]["message_id"])
+
+
+def _child_payload(job, step, child):
+    """One fan-out child as an ordinary queue item (its own id; the step's
+    queue, priority, routing; the fan-out's max_attempts)."""
+    return {
+        **_route_of(step),
+        "id": child.message_id,
+        "protocol": "iac-bus/1.1",
+        "channel": "orchestration",
+        "sender": "orchestrator",
+        "type": "orchestration.child.assign",
+        "queue": step.queue or "orchestration",
+        "priority": _step_priority(step),
+        "max_attempts": step.fan_out.max_attempts,
+        "message": {
+            "job_id": job.job_id,
+            "step_id": step.step_id,
+            "step": step.brief(),
+            "child": {"index": child.index, "count": step.fan_out.count},
+            "input": step.fan_out.inputs[child.index],
+        },
+    }
+
+
+def _child_row(job_id, step_id, child):
+    return dict(child.to_dict(), job_id=job_id, step_id=step_id)
+
+
+def _job_state_dict(job_entry):
+    return {
+        "steps": {sid: st.to_dict() for sid, st in job_entry["state"].step_states.items()},
+        "dispatched": sorted(job_entry["dispatched"]),
+        "nonce": job_entry["nonce"],
+        "items": {sid: dict(item) for sid, item in job_entry["items"].items()},
+    }
+
+
+def _job_status(job_entry):
+    return job_summary(job_entry["spec"], job_entry["state"])["status"]
+
+
+def _persist_job_locked(job_entry, children=()):
+    _store.jobs.save_state(job_entry["spec"].job_id, _job_state_dict(job_entry), _job_status(job_entry),
+                           list(children))
+
+
+def _dispatch_ready_steps_locked(job_entry, now=None, children_changed=()):
+    """Skip steps that can no longer run, then turn ready steps into queue
+    items: one per plain step, one per input of a fan-out step. Saves the
+    job (and every child row) before returning, so the items exist in the
+    store's record before anyone can claim them. The caller posts them after
+    releasing ``_jobs_lock``."""
+    now = now or time.time()
+    spec, state = job_entry["spec"], job_entry["state"]
+    rows = list(children_changed)
     payloads = []
-    for step in ready:
+    for step in advance(spec, state, now):
         if step.step_id in job_entry["dispatched"]:
             continue
         job_entry["dispatched"].add(step.step_id)
-        payloads.append(_build_assignment_payload(job_entry["spec"], step))
+        if step.fan_out is None:
+            message_id = _step_message_id(job_entry["nonce"], step.step_id)
+            job_entry["items"][step.step_id] = {"message_id": message_id, "acked": False}
+            _step_index[message_id] = (spec.job_id, step.step_id)
+            payloads.append(_build_assignment_payload(spec, step, job_entry, message_id=message_id))
+            continue
+        mark_step_running(state, step.step_id, now=now, assigned_to="fan-out")
+        children = [ChildState(index=i, message_id=_child_message_id(job_entry["nonce"], step.step_id, i))
+                    for i in range(step.fan_out.count)]
+        job_entry["fanout"][step.step_id] = FanOutState(step.fan_out, children)
+        for child in children:
+            _child_index[child.message_id] = (spec.job_id, step.step_id, child.index)
+            rows.append(_child_row(spec.job_id, step.step_id, child))
+            payloads.append(_child_payload(spec, step, child))
+    _withdraw_closed_items_locked(job_entry)
+    _persist_job_locked(job_entry, rows)
+    _schedule_gates_locked(job_entry, now)
     return payloads
 
 
+def _withdraw_closed_items_locked(job_entry):
+    """A plain step that finished (by a status message, a timeout or a dead
+    letter) while its item was still unclaimed: take the item off the queue
+    so nobody runs a finished step. A leased item is left to its worker."""
+    state, closed = job_entry["state"], job_entry["closed_items"]
+    for step_id, item in job_entry["items"].items():
+        if step_id in closed or item["acked"] or not state.get_state(step_id).status.terminal:
+            continue
+        closed.add(step_id)
+        _store.delete_message(item["message_id"], only_pending=True)
+
+
+def _schedule_gates_locked(job_entry, now):
+    """Note when the clock alone can next change this job, and tell the timer."""
+    job_entry["next_gate"] = next_gate(job_entry["spec"], job_entry["state"], now, job_entry["dispatched"])
+    if job_entry["next_gate"] is not None:
+        _job_timer.poke()
+
+
+def _jobs_next_gate():
+    """The earliest time gate of any job (``time.time()`` value), or None."""
+    with _jobs_lock:
+        gates = [entry["next_gate"] for entry in _jobs.values() if entry.get("next_gate") is not None]
+    return min(gates) if gates else None
+
+
+def _on_jobs_due():
+    """The timer's callback: dispatch what the clock made ready (or timed out)."""
+    now = time.time()
+    payloads = []
+    fired = 0
+    with _jobs_lock:
+        for entry in list(_jobs.values()):
+            gate = entry.get("next_gate")
+            if gate is None or gate > now:
+                continue
+            fired += 1
+            payloads += _dispatch_ready_steps_locked(entry, now=now)
+    if fired:
+        _metric_inc("orchestration_timer_dispatches", fired)
+        logger.info("orchestration_timer_fired jobs=%s items=%s", fired, len(payloads))
+    _post_assignments(payloads)
+
+
+def _withdraw_children_locked(job_entry, step_id, reason, now):
+    """Pending children of a step that has resolved: delete the unclaimed
+    ones from the queue (a leased one finishes, unjoined). Returns the rows."""
+    fan = job_entry["fanout"].get(step_id)
+    if fan is None:
+        return []
+    rows = []
+    for child in fan.cancel_pending(reason, now):
+        _store.delete_message(child.message_id, only_pending=True)
+        rows.append(_child_row(job_entry["spec"].job_id, step_id, child))
+    return rows
+
+
+def _drop_job_locked(job_entry):
+    """A job replaced by a new one with the same id: forget its children and
+    step items (the unclaimed ones leave the queue)."""
+    job_entry["next_gate"] = None
+    for step_id, fan in job_entry["fanout"].items():
+        for child in fan.children:
+            _child_index.pop(child.message_id, None)
+            if child.status == CHILD_PENDING:
+                _store.delete_message(child.message_id, only_pending=True)
+    for item in job_entry["items"].values():
+        _step_index.pop(item["message_id"], None)
+        if not item["acked"]:
+            _store.delete_message(item["message_id"], only_pending=True)
+
+
 def _register_job_locked(job_spec):
+    """Register (or replace) a job; returns the items to post."""
+    old = _jobs.get(job_spec.job_id)
+    if old is not None:
+        _drop_job_locked(old)
+    now = time.time()
     job_entry = {
         "spec": job_spec,
-        "state": build_job_state(job_spec),
+        "state": build_job_state(job_spec, now),
         "dispatched": set(),
+        "nonce": uuid.uuid4().hex,
+        "fanout": {},
+        "items": {},
+        "closed_items": set(),
+        "next_gate": None,
+        "created_at": now,
     }
     _jobs[job_spec.job_id] = job_entry
-    return _dispatch_ready_steps_locked(job_entry)
+    _store.jobs.save_job(job_spec.job_id, job_spec.to_dict(), _job_state_dict(job_entry), _job_status(job_entry), now)
+    return _dispatch_ready_steps_locked(job_entry, now=now)
 
 
-def _update_job_step_locked(job_entry, step_id, status, sender):
+def _update_job_step_locked(job_entry, step_id, status, sender, reason=None):
     now = time.time()
     state = job_entry["state"]
     step_state = state.get_state(step_id)
@@ -488,7 +854,188 @@ def _update_job_step_locked(job_entry, step_id, status, sender):
         step_state.mark(StepStatus.TIMED_OUT, now=now)
     else:
         step_state.mark(status_enum, now=now)
-    return _dispatch_ready_steps_locked(job_entry, now=now)
+    if isinstance(reason, str) and reason and status_enum.terminal and status_enum != StepStatus.COMPLETED:
+        step_state.reason = reason[:LOCK_REASON_MAX_CHARS]
+    rows = []
+    if status_enum.terminal:  # an aborted fan-out step: its unclaimed children go
+        rows = _withdraw_children_locked(job_entry, step_id, f"withdrawn: step {status}", now)
+    return _dispatch_ready_steps_locked(job_entry, now=now, children_changed=rows)
+
+
+def _resolve_fan_out_locked(job_entry, step_id, now, changed=()):
+    """After a child finished: if the barrier has an outcome, resolve the
+    step (failing withdraws the rest) and dispatch what it unblocked.
+    Returns the items to post; saves ``changed`` child rows either way."""
+    fan = job_entry["fanout"][step_id]
+    step_state = job_entry["state"].get_state(step_id)
+    outcome = fan.outcome() if not step_state.status.terminal else None
+    if outcome is None:
+        if changed:
+            _store.jobs.save_children(list(changed))
+        return []
+    rows = list(changed)
+    if outcome == StepStatus.FAILED:
+        step_state.reason = fan.failure_reason()
+        rows += _withdraw_children_locked(job_entry, step_id, "withdrawn: the step failed", now)
+    step_state.mark(outcome, now)
+    logger.info("orchestration_fan_out_resolved job_id=%s step_id=%s status=%s counts=%s",
+                job_entry["spec"].job_id, step_id, outcome.value, fan.counts())
+    return _dispatch_ready_steps_locked(job_entry, now=now, children_changed=rows)
+
+
+def _open_child_locked(message_id, status=CHILD_PENDING):
+    """(job_entry, step_id, fan, child) for a child in ``status`` whose step is still open, else None."""
+    binding = _child_index.get(message_id)
+    if binding is None:
+        return None
+    job_id, step_id, index = binding
+    job_entry = _jobs.get(job_id)
+    fan = job_entry["fanout"].get(step_id) if job_entry else None
+    if fan is None or index >= len(fan.children) or fan.children[index].message_id != message_id:
+        return None
+    if job_entry["state"].get_state(step_id).status.terminal or fan.children[index].status != status:
+        return None
+    return job_entry, step_id, fan, fan.children[index]
+
+
+def _post_assignments(payloads):
+    for assignment in payloads:
+        _bus_add_message(assignment)
+    if payloads:
+        _metric_inc("orchestration_dispatches", len(payloads))
+        children = sum(1 for p in payloads if p.get("type") == "orchestration.child.assign")
+        if children:
+            _metric_inc("orchestration_children_posted", children)
+
+
+def _ack_child(queue, message_id, worker, lease_id, result):
+    """Ack a fan-out child: the store deletes the item and saves its result
+    in one transaction, then the barrier may resolve. Returns (message,
+    error, http_status, fan_out_info). A child whose step has already
+    resolved is acked on the queue but not joined."""
+    binding = _child_index.get(message_id)
+    _bus_prune()  # outside _jobs_lock: pruning can dead-letter items (hooks)
+    payloads = []
+    with _jobs_lock:
+        found = _open_child_locked(message_id)
+        if found is not None and result is not None:
+            limit = found[2].spec.result_max_bytes
+            try:
+                size = json_size(result)
+            except (TypeError, ValueError):
+                size = limit + 1
+            if size > limit:
+                return None, (f"result is {size} bytes; this step accepts at most {limit}. The item is still "
+                              "leased to you: ack it again with a smaller result"), 413, None
+        row = None
+        now = time.time()
+        if found is not None:
+            job_entry, step_id, fan, child = found
+            done = ChildState(index=child.index, message_id=message_id, status=CHILD_DONE, result=result,
+                              worker=worker, finished_at=now)
+            row = _child_row(job_entry["spec"].job_id, step_id, done)
+        msg, error = _store.ack_queue(queue, message_id, worker, lease_id, child=row)
+        if error:
+            return msg, error, 404 if error == "not found" else 409, None
+        info = None
+        if binding is not None:
+            info = {"job_id": binding[0], "step_id": binding[1], "index": binding[2], "joined": found is not None}
+        if found is not None:
+            fan.finish(child.index, CHILD_DONE, result=result, worker=worker, now=now)
+            _metric_inc("orchestration_children_done")
+            payloads = _resolve_fan_out_locked(job_entry, step_id, now)
+    _post_assignments(payloads)
+    return msg, None, 200, info
+
+
+def _open_step_item_locked(message_id):
+    """(job_entry, step_id, item) for the current item of a plain step, else None."""
+    binding = _step_index.get(message_id)
+    if binding is None:
+        return None
+    job_id, step_id = binding
+    job_entry = _jobs.get(job_id)
+    item = job_entry["items"].get(step_id) if job_entry else None
+    if item is None or item["message_id"] != message_id:
+        return None
+    return job_entry, step_id, item
+
+
+def _ack_step_item(queue, message_id, worker, lease_id):
+    """Ack a plain step's item: the store deletes it and records, in the same
+    transaction, that the step's item was acked (so a restarted bus never
+    posts it again). The step itself still completes by its status message."""
+    _bus_prune()  # outside _jobs_lock: pruning can dead-letter items (hooks)
+    with _jobs_lock:
+        found = _open_step_item_locked(message_id)
+        if found is not None:
+            job_entry, _step_id, item = found
+            item["acked"] = True
+            job = (job_entry["spec"].job_id, _job_state_dict(job_entry), _job_status(job_entry))
+            msg, error = _store.ack_queue(queue, message_id, worker, lease_id, job=job)
+            if error:
+                item["acked"] = False
+            return msg, error
+    # the item of a replaced job: an ordinary ack
+    return _ack_queue_message(queue, message_id, worker, lease_id, requeue=False)
+
+
+def _on_step_item_dead(message):
+    """A plain step's item was dead-lettered: the step fails (its dependents
+    are skipped) instead of the job waiting for it forever."""
+    if message.get("id") not in _step_index:
+        return
+    with _jobs_lock:
+        found = _open_step_item_locked(message["id"])
+        if found is None:
+            return
+        job_entry, step_id, _item = found
+        step_state = job_entry["state"].get_state(step_id)
+        if step_state.status.terminal:
+            return
+        now = time.time()
+        step_state.mark(StepStatus.FAILED, now)
+        step_state.reason = _dead_reason(message)
+        _metric_inc("orchestration_steps_dead_lettered")
+        logger.info("orchestration_step_dead_lettered job_id=%s step_id=%s message_id=%s",
+                    job_entry["spec"].job_id, step_id, message["id"])
+        payloads = _dispatch_ready_steps_locked(job_entry, now=now)
+    _post_assignments(payloads)
+
+
+def _dead_reason(message):
+    detail = message.get("last_error") or message.get("dead_reason") or ""
+    reason = "its queue item was dead-lettered" + (f": {detail}" if detail else "")
+    return reason[:LOCK_REASON_MAX_CHARS]
+
+
+def _on_child_dead(message):
+    """A fan-out child was dead-lettered: it failed; the barrier may resolve."""
+    if message.get("id") not in _child_index:
+        return
+    with _jobs_lock:
+        found = _open_child_locked(message["id"])
+        if found is None:
+            return
+        job_entry, step_id, fan, child = found
+        now = time.time()
+        fan.finish(child.index, CHILD_FAILED, error=message.get("last_error") or message.get("dead_reason"), now=now)
+        _metric_inc("orchestration_children_failed")
+        payloads = _resolve_fan_out_locked(job_entry, step_id, now,
+                                           [_child_row(job_entry["spec"].job_id, step_id, child)])
+    _post_assignments(payloads)
+
+
+def _on_children_redriven(messages):
+    """Dead children redriven while their step still waits: wait for them again."""
+    with _jobs_lock:
+        for message in messages:
+            found = _open_child_locked(message.get("id"), CHILD_FAILED)
+            if found is None:
+                continue
+            job_entry, step_id, fan, child = found
+            if fan.reopen(child.index):
+                _store.jobs.save_children([_child_row(job_entry["spec"].job_id, step_id, child)])
 
 
 def _prepare_orchestration_action(payload):
@@ -499,7 +1046,7 @@ def _prepare_orchestration_action(payload):
             return None, ("job payload required", 400)
         try:
             job_spec = JobSpec.from_dict(message["job"])
-            validate_job_spec(job_spec)
+            validate_job_spec(job_spec, max_children=BUS_FANOUT_MAX_CHILDREN)
         except (KeyError, TypeError, ValueError) as exc:
             return None, (str(exc), 400)
         return {"action": "job", "job_spec": job_spec}, None
@@ -513,7 +1060,7 @@ def _prepare_orchestration_action(payload):
         if not job_id or not step_id or not status:
             return None, ("job_id, step_id, status required", 400)
         try:
-            StepStatus(status)
+            status_enum = StepStatus(status)
         except ValueError as exc:
             return None, (str(exc), 400)
         with _jobs_lock:
@@ -522,11 +1069,19 @@ def _prepare_orchestration_action(payload):
                 return None, ("job not found", 404)
             if step_id not in job_entry["state"].step_states:
                 return None, ("step not found", 404)
+            step = job_entry["spec"].step_map()[step_id]
+            if step.fan_out is not None and not status_enum.terminal:
+                return None, (f"step {step_id} is a fan-out step: it runs and completes through its children's "
+                              "acks. Post failed or skipped to abort it.", 409)
+            if step.fan_out is not None and status_enum == StepStatus.COMPLETED:
+                return None, (f"step {step_id} is a fan-out step: it completes when its children are acked, "
+                              "not by a status message. Post failed or skipped to abort it.", 409)
         return {
             "action": "step_status",
             "job_id": job_id,
             "step_id": step_id,
             "status": status,
+            "reason": message.get("reason"),
         }, None
     return None, None
 
@@ -540,7 +1095,7 @@ def _bus_add_message(payload):
     queue = payload.get("queue", "")
     status = STATUS_PENDING if queue else STATUS_PUBLISHED
     msg = {
-        "id": uuid.uuid4().hex,
+        "id": payload.get("id") or uuid.uuid4().hex,  # internal callers only (fan-out children)
         "ts": time.time(),
         "protocol": payload.get("protocol") or "iac-bus/1.0",
         "channel": payload["channel"],
@@ -557,8 +1112,14 @@ def _bus_add_message(payload):
     for key in ("conversation_id", "reply_to", "recipient", "group", "headers", "ttl_seconds"):
         if payload.get(key) is not None:
             msg[key] = payload[key]
+    if queue:
+        msg["attempts"] = 0
+        msg["max_attempts"] = payload.get("max_attempts") or max(BUS_QUEUE_MAX_ATTEMPTS, 0)
+        msg["not_before"] = 0
     _store.add_message(msg)
     _bus_new_message.set()
+    if queue:
+        _claim_waiters.dispatch(queue, hint=lambda waiter: routed_to(msg, waiter.audience))
     logger.debug(
         "bus_message_added id=%s channel=%s type=%s queue=%s status=%s sender=%s",
         msg["id"],
@@ -590,24 +1151,54 @@ def _publish_lock_event(kind, lock):
 _store.locks.on_event = _publish_lock_event
 
 
-def _filter_messages(channel, since_id, limit, include_queue):
-    return _page_messages(channel, since_id, limit, include_queue)["messages"]
+def _on_queue_event(kind, message):
+    """Store hook: count lease expiries; announce dead letters on ``queues``
+    and fail the A2A task a dead item carried."""
+    if kind == "lease_expired":
+        _metric_inc("queue_lease_expiries")
+        return
+    if kind != "dead_lettered":
+        return
+    _metric_inc("queue_dead_lettered")
+    logger.info("queue_dead_lettered queue=%s message_id=%s attempts=%s reason=%s",
+                message.get("queue"), message.get("id"), message.get("attempts"), message.get("dead_reason"))
+    _bus_add_message({
+        "protocol": "iac-bus/1.1",
+        "channel": QUEUE_EVENTS_CHANNEL,
+        "sender": "iac-bus",
+        "message": {key: message.get(key) for key in (
+            "id", "queue", "channel", "sender", "attempts", "max_attempts", "dead_reason", "last_error")},
+        "type": "queue.dead_lettered",
+        "queue": "",
+        "priority": 0,
+    })
+    _a2a_on_queue_done(message, acked=False, requeue=False, result=None,
+                       reason=message.get("last_error") or message.get("dead_reason") or "")
+    _on_child_dead(message)
+    _on_step_item_dead(message)
 
 
-def _page_messages(channel, since_id, limit, include_queue):
+_store.on_queue_event = _on_queue_event
+
+
+def _filter_messages(channel, since_id, limit, include_queue, audience=None):
+    return _page_messages(channel, since_id, limit, include_queue, audience)["messages"]
+
+
+def _page_messages(channel, since_id, limit, include_queue, audience=None):
     # Expire stale locks first so readers of the `locks` channel see
     # lock.expired events without anyone touching the lock endpoints.
     _store.locks.sweep()
     _bus_prune()
-    return _store.page_messages(channel, since_id, include_queue, limit)
+    return _store.page_messages(channel, since_id, include_queue, limit, audience=audience)
 
 
-def _claim_queue_message(queue, worker, lease_seconds):
+def _claim_queue_message(queue, worker, lease_seconds, audience=None):
     now = time.time()
     _bus_prune(now)
     if lease_seconds is None:
         lease_seconds = BUS_QUEUE_LEASE_SECONDS
-    message = _store.claim_queue(queue, worker, lease_seconds, now)
+    message = _store.claim_queue(queue, worker, lease_seconds, now, audience=audience)
     if message is not None:
         logger.debug(
             "queue_message_claimed queue=%s message_id=%s worker=%s lease_seconds=%s lease_id=%s",
@@ -620,13 +1211,45 @@ def _claim_queue_message(queue, worker, lease_seconds):
     return message
 
 
-def _ack_queue_message(queue, message_id, worker, lease_id, requeue):
-    _bus_prune()
-    message, error = _store.ack_queue(queue, message_id, worker, lease_id, requeue)
+def _waiter_claim(waiter):
+    """One store claim on behalf of a long-polling caller (see claim_waiters.py)."""
+    if waiter.run_id:
+        run = _store.runs.get(waiter.run_id)
+        if not run or run.get("status") != "active":
+            return None
+    return _store.claim_queue(waiter.queue, waiter.worker, waiter.lease_seconds, time.time(),
+                              audience=waiter.audience)
+
+
+def _waiter_next_due(queue):
+    now = time.time()
+    due = _store.next_due(queue, now)
+    return None if due is None else max(due - now, 0.0)
+
+
+def _on_claim_handoff(waiter, message):
+    _metric_inc("queue_claim_handoffs")
+    logger.debug("queue_message_handed_off queue=%s message_id=%s worker=%s lease_id=%s",
+                 waiter.queue, message["id"], waiter.worker, message["lease_id"])
+
+
+_claim_waiters = ClaimWaiters(_waiter_claim, _waiter_next_due, tick_seconds=BUS_CLAIM_WAIT_TICK_SECONDS,
+                              on_handoff=_on_claim_handoff, before_dispatch=_bus_prune)
+
+
+def _ack_queue_message(queue, message_id, worker, lease_id, requeue, delay=None, reason="", count_attempt=True,
+                       nack=False):
+    now = time.time()
+    _bus_prune(now)
+    if nack:
+        message, error = _store.nack_queue(queue, message_id, worker, lease_id, now, requeue=requeue, delay=delay,
+                                           reason=reason, count_attempt=count_attempt)
+    else:
+        message, error = _store.ack_queue(queue, message_id, worker, lease_id)
     if error is None:
         logger.debug(
             "queue_message_%s queue=%s message_id=%s worker=%s lease_id=%s",
-            "nacked" if requeue else "acked",
+            "nacked" if nack else "acked",
             queue,
             message_id,
             worker,
@@ -649,6 +1272,10 @@ def bus_post_message():
         return _forbidden("channel", payload["channel"])
     if payload["queue"] and not _grant_allows("queues", payload["queue"]):
         return _forbidden("queue", payload["queue"])
+    if payload["queue"] and BUS_QUEUE_MAX_ITEMS > 0 and _store.live_count(payload["queue"]) >= BUS_QUEUE_MAX_ITEMS:
+        _metric_inc("queue_full_refusals")
+        return jsonify({"error": f"queue full: {payload['queue']} holds {BUS_QUEUE_MAX_ITEMS} pending or leased "
+                                 "items; retry after workers drain it"}), 429
     if _run_grants() is not None and str(payload.get("type") or "").startswith("orchestration."):
         return _forbidden("message type", payload["type"])
     orch_action, orch_error = _prepare_orchestration_action(payload)
@@ -677,11 +1304,9 @@ def bus_post_message():
                     orch_action["step_id"],
                     orch_action["status"],
                     payload["sender"],
+                    orch_action.get("reason"),
                 )
-        for assignment in payloads:
-            _bus_add_message(assignment)
-        if payloads:
-            _metric_inc("orchestration_dispatches", len(payloads))
+        _post_assignments(payloads)
         logger.debug(
             "orchestration_dispatch processed action=%s payloads_enqueued=%s",
             orch_action["action"],
@@ -691,7 +1316,12 @@ def bus_post_message():
             _a2a_on_step_status(orch_action, payload.get("message") or {})
     _a2a_on_message(payload)
     _metric_observe("post_latency_ms", (time.time() - started) * 1000)
-    return jsonify({"success": True, "message": msg}), 201
+    reply = {"success": True, "message": msg}
+    if msg.get("queue"):
+        # False: addressed to an agent or group with no live member. The item
+        # stays queued (GET /bus/queues/unroutable lists it) until one appears.
+        reply["routable"] = _routable(msg)
+    return jsonify(reply), 201
 
 
 @app.route("/bus/messages", methods=["GET"])
@@ -715,9 +1345,10 @@ def bus_get_messages():
     if limit > 200:
         limit = 200
 
+    audience = _audience(for_claim=False)
     deadline = time.time() + wait_seconds if wait_seconds > 0 else None
     while True:
-        page = _page_messages(channel, since_id, limit, include_queue)
+        page = _page_messages(channel, since_id, limit, include_queue, audience)
         # A lost cursor is news in itself: answer at once, do not wait.
         if page["messages"] or page["cursor_lost"] or deadline is None:
             break
@@ -726,7 +1357,7 @@ def bus_get_messages():
             break
         _bus_new_message.clear()
         # Re-check after clear to avoid missing a notify that raced with clear.
-        page = _page_messages(channel, since_id, limit, include_queue)
+        page = _page_messages(channel, since_id, limit, include_queue, audience)
         if page["messages"] or page["cursor_lost"]:
             break
         _bus_new_message.wait(timeout=min(remaining, 0.25))
@@ -765,9 +1396,31 @@ def bus_claim_queue_message():
             return jsonify({"error": "lease_seconds must be number"}), 400
         if lease_seconds <= 0:
             return jsonify({"error": "lease_seconds must be > 0"}), 400
+    wait_seconds = data.get("wait_seconds", 0)
+    if wait_seconds is None:
+        wait_seconds = 0
+    if not _is_number(wait_seconds):
+        return jsonify({"error": "wait_seconds must be number"}), 400
+    if wait_seconds < 0:
+        return jsonify({"error": "wait_seconds must be >= 0"}), 400
+    wait_seconds = float(min(wait_seconds, BUS_WAIT_SECONDS_MAX))
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
-    msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds)
+    _metric_inc("queue_claim_requests")
+    audience = _audience(for_claim=True)
+    if wait_seconds > 0:
+        run = getattr(g, "run", None)
+        _bus_prune()
+        waiter = Waiter(queue.strip(), worker.strip(),
+                        float(lease_seconds) if lease_seconds is not None else float(BUS_QUEUE_LEASE_SECONDS),
+                        audience, run_id=run["run_id"] if run else "")
+        msg = _claim_waiters.wait(waiter, wait_seconds)
+        if msg is None or waiter.message is not None:  # it waited: timed out, or was handed an item
+            _metric_inc("queue_claim_waits")
+            if msg is None:
+                _metric_inc("queue_claim_wait_timeouts")
+    else:
+        msg = _claim_queue_message(queue.strip(), worker.strip(), lease_seconds, audience)
     _metric_observe("claim_latency_ms", (time.time() - started) * 1000)
     if not msg:
         return ("", 204)
@@ -792,20 +1445,32 @@ def bus_ack_queue_message():
         return jsonify({"error": "lease_id required"}), 400
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
-    msg, error = _ack_queue_message(
-        queue.strip(),
-        message_id.strip(),
-        worker.strip(),
-        lease_id.strip(),
-        requeue=False,
-    )
+    fan_out = None
+    if message_id.strip() in _child_index:
+        msg, error, code, fan_out = _ack_child(queue.strip(), message_id.strip(), worker.strip(), lease_id.strip(),
+                                               data.get("result"))
+        if code == 413:
+            return jsonify({"error": error}), 413
+    elif message_id.strip() in _step_index:
+        msg, error = _ack_step_item(queue.strip(), message_id.strip(), worker.strip(), lease_id.strip())
+    else:
+        msg, error = _ack_queue_message(
+            queue.strip(),
+            message_id.strip(),
+            worker.strip(),
+            lease_id.strip(),
+            requeue=False,
+        )
     if error == "not found":
         return jsonify({"error": "message not found"}), 404
     if error:
         return jsonify({"error": error}), 409
     _metric_inc("queue_acks")
     _a2a_on_queue_done(msg, acked=True, requeue=False, result=data.get("result"), reason="")
-    return jsonify({"success": True, "message": msg})
+    reply = {"success": True, "message": msg}
+    if fan_out is not None:
+        reply["fan_out"] = fan_out
+    return jsonify(reply)
 
 
 @app.route("/bus/queues/nack", methods=["POST"])
@@ -829,6 +1494,12 @@ def bus_nack_queue_message():
     reason = data.get("reason") or ""
     if not isinstance(reason, str):
         return jsonify({"error": "reason must be string"}), 400
+    delay = data.get("delay_seconds")
+    if delay is not None and (not _is_number(delay) or delay < 0):
+        return jsonify({"error": "delay_seconds must be a number >= 0"}), 400
+    count_attempt = data.get("count_attempt", True)
+    if not isinstance(count_attempt, bool):
+        return jsonify({"error": "count_attempt must be boolean"}), 400
     if not _grant_allows("queues", queue.strip()):
         return _forbidden("queue", queue.strip())
     msg, error = _ack_queue_message(
@@ -837,14 +1508,118 @@ def bus_nack_queue_message():
         worker.strip(),
         lease_id.strip(),
         requeue=requeue,
+        delay=float(delay) if delay is not None else None,
+        reason=reason[:LOCK_REASON_MAX_CHARS],
+        count_attempt=count_attempt,
+        nack=True,
     )
     if error == "not found":
         return jsonify({"error": "message not found"}), 404
     if error:
         return jsonify({"error": error}), 409
     _metric_inc("queue_nacks")
-    _a2a_on_queue_done(msg, acked=False, requeue=requeue, result=None, reason=reason)
+    if msg.get("status") == STATUS_PENDING:
+        _claim_waiters.dispatch(queue.strip())
+    _a2a_on_queue_done(msg, acked=False, requeue=msg.get("status") != STATUS_DEAD, result=None, reason=reason)
     return jsonify({"success": True, "message": msg})
+
+
+@app.route("/bus/queues/dead", methods=["GET"])
+def bus_list_dead_letters():
+    """Items that used up their attempts or were rejected; kept for a human or a redrive."""
+    queue = (request.args.get("queue") or "").strip()
+    if not queue:
+        return jsonify({"error": "queue required"}), 400
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        return jsonify({"error": "limit must be integer"}), 400
+    limit = max(1, min(limit, 1000))
+    _bus_prune()
+    return jsonify({"queue": queue, "messages": _store.list_dead(queue, limit), "count": _store.dead_count(queue)})
+
+
+@app.route("/bus/queues/redrive", methods=["POST"])
+def bus_redrive_dead_letters():
+    """Return dead letters to their queue with a fresh set of attempts (all of them, or ``message_ids``)."""
+    data = request.get_json(silent=True) or {}
+    queue = data.get("queue", "")
+    if not isinstance(queue, str) or not queue.strip():
+        return jsonify({"error": "queue required"}), 400
+    queue = queue.strip()
+    ids = data.get("message_ids")
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        return jsonify({"error": "message_ids must be a list of strings"}), 400
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    moved = _store.redrive(queue, ids)
+    if moved:
+        _on_children_redriven(moved)
+        _metric_inc("queue_redriven", len(moved))
+        _bus_new_message.set()
+        _claim_waiters.dispatch(queue)
+    logger.info("queue_redriven queue=%s count=%s by=%s", queue, len(moved), _actor_from_request(None) or "-")
+    return jsonify({"success": True, "queue": queue, "messages": moved})
+
+
+@app.route("/bus/queues/unroutable", methods=["GET"])
+def bus_list_unroutable():
+    """Pending items addressed to an agent or group with no live run that may
+    claim them. They are kept, not dropped or dead-lettered: an agent can come
+    back (a restarted adapter registers again), and /bus/queues/route can
+    re-address them. Without ``queue`` it covers every queue (unrestricted
+    callers only)."""
+    queue = (request.args.get("queue") or "").strip() or None
+    if queue is None and _run_grants() is not None:
+        return _forbidden("listing", "(all queues)")
+    if queue is not None and not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    try:
+        limit = max(1, min(int(request.args.get("limit", "100")), 1000))
+    except ValueError:
+        return jsonify({"error": "limit must be integer"}), 400
+    _bus_prune()
+    found = _unroutable(queue)
+    return jsonify({"queue": queue, "messages": found[:limit], "count": len(found)})
+
+
+@app.route("/bus/queues/route", methods=["POST"])
+def bus_route_queue_item():
+    """Re-address a pending item: set ``recipient`` and ``group`` (absent or
+    blank clears one; both blank makes it claimable by anyone). Only its
+    sender (by run token) or the operator (shared token) may do this."""
+    data = request.get_json(silent=True) or {}
+    queue = data.get("queue", "")
+    message_id = data.get("message_id", "")
+    if not isinstance(queue, str) or not queue.strip():
+        return jsonify({"error": "queue required"}), 400
+    if not isinstance(message_id, str) or not message_id.strip():
+        return jsonify({"error": "message_id required"}), 400
+    errors = []
+    recipient, group = _normalize_route(data, errors)
+    if errors:
+        return jsonify({"error": "invalid route", "details": errors}), 400
+    queue, message_id = queue.strip(), message_id.strip()
+    if not _grant_allows("queues", queue):
+        return _forbidden("queue", queue)
+    current = _store.get_message(message_id)
+    if not current or current.get("queue") != queue:
+        return jsonify({"error": "message not found"}), 404
+    run = getattr(g, "run", None)
+    if run and current.get("sender") != run["actor"]:
+        return jsonify({"error": "forbidden", "reason": "only the item's sender or the operator may re-address it"}), 403
+    msg, error = _store.set_route(queue, message_id, recipient or "", group or "")
+    if error == "not found":
+        return jsonify({"error": "message not found"}), 404
+    if error:
+        return jsonify({"error": error}), 409
+    _bus_new_message.set()
+    _claim_waiters.dispatch(queue, hint=lambda waiter: routed_to(msg, waiter.audience))
+    logger.info("queue_rerouted queue=%s message_id=%s recipient=%s group=%s by=%s", queue, message_id,
+                recipient or "-", group or "-", _actor_from_request(None) or "-")
+    return jsonify({"success": True, "message": msg, "routable": _routable(msg)})
 
 
 @app.route("/bus/queues/renew", methods=["POST"])
@@ -880,13 +1655,24 @@ def bus_renew_queue_lease():
 
 @app.route("/bus/orchestration/jobs/<job_id>", methods=["GET"])
 def bus_get_orchestration_job(job_id):
+    """The job, each step's state, the overall ``status`` (running /
+    completed / failed / canceled) with step counts, and for fan-out steps
+    the barrier: done / failed / pending counts, the failed children and
+    (unless ``results=false``) the results in input order."""
+    include_results = _parse_bool(request.args.get("results", "true"))
     with _jobs_lock:
         entry = _jobs.get(job_id)
         if not entry:
             return jsonify({"error": "job not found"}), 404
         job = entry["spec"].to_dict()
         state = {step_id: step_state.to_dict() for step_id, step_state in entry["state"].step_states.items()}
-    return jsonify({"job": job, "state": state})
+        summary = job_summary(entry["spec"], entry["state"])
+        body = {"job": job, "state": state, "status": summary["status"], "progress": summary["steps"]}
+        if entry["items"]:
+            body["items"] = {sid: dict(item) for sid, item in entry["items"].items()}
+        if entry["fanout"]:
+            body["fan_out"] = {sid: fan.join(include_results) for sid, fan in entry["fanout"].items()}
+    return jsonify(body)
 
 
 @app.route("/bus/orchestration/jobs/<job_id>/ready", methods=["GET"])
@@ -1140,6 +1926,7 @@ def agents_register():
     if not _is_number(ttl) or ttl <= 0:
         errors.append("run_ttl_seconds must be a number > 0")
     grants = _normalize_grants(data.get("grants"), errors) if "grants" in data else None
+    groups = _normalize_groups(data.get("groups"), errors)
     if errors:
         return jsonify({"error": "invalid register payload", "details": errors}), 400
     handle = handle.strip()
@@ -1159,7 +1946,7 @@ def agents_register():
     }
     _store.put_agent(record)
     run, run_token = _store.runs.create(handle, agent_uuid, ttl, role=role, medium=medium, session_id=session_id,
-                                        grants=grants)
+                                        grants=grants, groups=groups)
     _metric_inc("runs_registered")
     logger.debug(
         "agent_registered uuid=%s handle=%s role=%s run_id=%s actor=%s",
@@ -1232,6 +2019,7 @@ def agents_end_run():
     if run is None:
         return jsonify({"error": "run not found or not active"}), 404
     released = _store.locks.release_agent(run["actor"])
+    _claim_waiters.cancel_run(run_id)
     _metric_inc("runs_ended")
     if released:
         _metric_inc("locks_released", len(released))
@@ -1432,6 +2220,11 @@ def _a2a_send_message(params, run):
         queue = meta.get("queue") or _a2a_default_queue()
         if not isinstance(queue, str) or not queue.strip():
             raise JsonRpcError(INVALID_PARAMS, "metadata.queue must be a non-empty string")
+        route_errors = []
+        recipient, group = _normalize_route(meta, route_errors)
+        if route_errors:
+            raise JsonRpcError(INVALID_PARAMS, "metadata: " + "; ".join(route_errors))
+        route = {key: value for key, value in (("recipient", recipient), ("group", group)) if value}
         if not _grant_allows("queues", queue):
             _metric_inc("grant_denials")
             raise JsonRpcError(PERMISSION_DENIED, f"this agent may not use queue {queue!r}")
@@ -1452,17 +2245,17 @@ def _a2a_send_message(params, run):
             item = _bus_add_message({
                 "protocol": "iac-bus/1.1", "channel": "a2a", "sender": actor, "type": "a2a.task", "message": work,
                 "queue": queue, "priority": 0, "headers": {"a2a_task_id": task_id}, "conversation_id": context_id,
+                **route,
             })
             binding = {"kind": "queue", "message_id": item["id"]}
         else:
             job_id = f"a2a-{task_id}"
             spec = JobSpec.from_dict({"job_id": job_id, "name": (text[:80] or "a2a task"), "steps": [
-                {"id": "work", "queue": queue, "title": text[:120] or "a2a task", "metadata": work}]})
+                {"id": "work", "queue": queue, "title": text[:120] or "a2a task", "metadata": dict(work, **route)}]})
             validate_job_spec(spec)
             with _jobs_lock:
                 payloads = _register_job_locked(spec)
-            for assignment in payloads:
-                _bus_add_message(assignment)
+            _post_assignments(payloads)
             _metric_inc("orchestration_jobs")
             binding = {"kind": "job", "job_id": job_id, "step_id": "work"}
         now = time.time()
@@ -1535,6 +2328,7 @@ def _a2a_cancel_task(params, run):
                 leased_by = step.assigned_to or "" if step else ""
                 if step and not step.status.terminal:
                     mark_step_skipped(entry["state"], binding["step_id"])
+                    _persist_job_locked(entry)
         for msg in _store.list_messages("orchestration", "", True, 200):
             body = msg.get("message")
             if isinstance(body, dict) and body.get("job_id") == binding["job_id"]:
@@ -1710,6 +2504,7 @@ def health():
     pending, leased = _store.queue_counts(now)
     with _jobs_lock:
         jobs_active = len(_jobs)
+        jobs_running = sum(1 for entry in _jobs.values() if _job_status(entry) == "running")
     rss = _process_rss_bytes()
     payload = {
         "status": "ok",
@@ -1718,7 +2513,13 @@ def health():
         "messages_retained": messages_retained,
         "queue_pending_count": pending,
         "queue_leased_count": leased,
+        "queue_dead_count": _store.dead_count(),
+        "queue_unroutable_count": len(_unroutable()),
+        "queue_claim_waiters": _claim_waiters.count(),
         "jobs_active": jobs_active,
+        "jobs_running": jobs_running,
+        "jobs_durable": _store.jobs.durable,
+        "jobs_next_gate_in_seconds": _seconds_until(_jobs_next_gate()),
         "locks_held": _store.locks.count(),
         "locks_durable": _store.locks.durable,
         "runs_active": _store.runs.active_count(),
@@ -1746,8 +2547,23 @@ def metrics():
             "queue_acks": _metrics["queue_acks"],
             "queue_nacks": _metrics["queue_nacks"],
             "queue_renews": _metrics["queue_renews"],
+            "queue_lease_expiries": _metrics["queue_lease_expiries"],
+            "queue_dead_lettered": _metrics["queue_dead_lettered"],
+            "queue_redriven": _metrics["queue_redriven"],
+            "queue_full_refusals": _metrics["queue_full_refusals"],
+            "queue_claim_requests": _metrics["queue_claim_requests"],
+            "queue_claim_waits": _metrics["queue_claim_waits"],
+            "queue_claim_wait_timeouts": _metrics["queue_claim_wait_timeouts"],
+            "queue_claim_handoffs": _metrics["queue_claim_handoffs"],
             "orchestration_jobs": _metrics["orchestration_jobs"],
             "orchestration_dispatches": _metrics["orchestration_dispatches"],
+            "orchestration_children_posted": _metrics["orchestration_children_posted"],
+            "orchestration_children_done": _metrics["orchestration_children_done"],
+            "orchestration_children_failed": _metrics["orchestration_children_failed"],
+            "orchestration_jobs_restored": _metrics["orchestration_jobs_restored"],
+            "orchestration_steps_reposted": _metrics["orchestration_steps_reposted"],
+            "orchestration_steps_dead_lettered": _metrics["orchestration_steps_dead_lettered"],
+            "orchestration_timer_dispatches": _metrics["orchestration_timer_dispatches"],
             "locks_acquired": _metrics["locks_acquired"],
             "lock_conflicts": _metrics["lock_conflicts"],
             "locks_renewed": _metrics["locks_renewed"],
@@ -1775,9 +2591,126 @@ def metrics():
             "leased_messages": leased,
             "locks_held": _store.locks.count(),
             "runs_active": _store.runs.active_count(),
+            "claim_waiters": _claim_waiters.count(),
         },
         "timers": timers,
     })
+
+
+def _seconds_until(when):
+    return None if when is None else round(max(when - time.time(), 0.0), 3)
+
+
+def _restore_jobs():
+    """Rebuild orchestration jobs from a durable store after a restart.
+
+    Step states, step items and child rows come from the store; the queue is
+    the truth for work still out. A fan-out child or a plain step's item
+    that is pending or leased stays as it is (its worker keeps its lease and
+    can still ack); one that was dead-lettered while the job record missed
+    it fails (the child, or the plain step); one that is gone without a
+    result or an ack (never posted, or lost) is posted again under the same
+    id. Nothing that was acked is posted again: an ack and its record are
+    saved in one transaction. Barriers that resolved, steps that became
+    ready (time gates that passed while the bus was down included) are then
+    dispatched, and the timer is armed for the gates still ahead."""
+    if not _store.jobs.durable:
+        return 0
+    rows_by_step = {}
+    for row in _store.jobs.load_children():
+        rows_by_step.setdefault((row["job_id"], row["step_id"]), []).append(row)
+    to_post = []
+    restored = reposted_steps = 0
+    now = time.time()
+    for record in _store.jobs.load_jobs():
+        try:
+            spec = JobSpec.from_dict(record["spec"])
+            saved = record.get("state") or {}
+            state = build_job_state(spec, now)
+            for step_id, step_state in (saved.get("steps") or {}).items():
+                if step_id in state.step_states:
+                    state.step_states[step_id] = StepState.from_dict(step_state)
+            items = {sid: {"message_id": str(item["message_id"]), "acked": bool(item.get("acked"))}
+                     for sid, item in (saved.get("items") or {}).items() if sid in state.step_states}
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("orchestration_restore_skipped job_id=%s error=%s", record.get("job_id"), exc)
+            continue
+        # A record written before step item ids were derived has no "items":
+        # its dispatched plain steps are left as they are.
+        entry = {"spec": spec, "state": state, "dispatched": set(saved.get("dispatched") or []),
+                 "nonce": saved.get("nonce") or uuid.uuid4().hex, "fanout": {}, "items": items,
+                 "closed_items": set(), "next_gate": None, "created_at": record.get("created_at") or now}
+        changed = []
+        for step in spec.steps:
+            rows = rows_by_step.get((spec.job_id, step.step_id))
+            if step.fan_out is None or not rows:
+                continue
+            fan = FanOutState(step.fan_out, [ChildState.from_dict(r) for r in rows])
+            entry["fanout"][step.step_id] = fan
+            step_open = not state.get_state(step.step_id).status.terminal
+            for child in fan.children:
+                _child_index[child.message_id] = (spec.job_id, step.step_id, child.index)
+                if not step_open or child.status != CHILD_PENDING:
+                    continue
+                item = _store.get_message(child.message_id)
+                if item is not None and item.get("status") == STATUS_DEAD:
+                    fan.finish(child.index, CHILD_FAILED, now=now,
+                               error=item.get("last_error") or item.get("dead_reason") or "dead-lettered")
+                    changed.append(_child_row(spec.job_id, step.step_id, child))
+        for step_id, item in items.items():
+            _step_index[item["message_id"]] = (spec.job_id, step_id)
+            step_state = state.get_state(step_id)
+            if item["acked"] or step_state.status.terminal:
+                continue
+            queued = _store.get_message(item["message_id"])
+            if queued is not None and queued.get("status") == STATUS_DEAD:
+                step_state.mark(StepStatus.FAILED, now)
+                step_state.reason = _dead_reason(queued)
+                _metric_inc("orchestration_steps_dead_lettered")
+        with _jobs_lock:
+            _jobs[spec.job_id] = entry
+            payloads = []
+            for step_id in list(entry["fanout"]):
+                payloads += _resolve_fan_out_locked(entry, step_id, now, changed)
+                changed = []
+            payloads += _dispatch_ready_steps_locked(entry, now=now, children_changed=changed)
+            # Work still out whose item is gone: post it again (same id). Items
+            # dispatched just now are in ``payloads`` already.
+            fresh = {p.get("id") for p in payloads}
+            for step_id, fan in entry["fanout"].items():
+                if state.get_state(step_id).status.terminal:
+                    continue
+                step = spec.step_map()[step_id]
+                for child in fan.children:
+                    if (child.status == CHILD_PENDING and child.message_id not in fresh
+                            and _store.get_message(child.message_id) is None):
+                        payloads.append(_child_payload(spec, step, child))
+            for step_id, item in entry["items"].items():
+                if (item["acked"] or state.get_state(step_id).status.terminal or item["message_id"] in fresh
+                        or _store.get_message(item["message_id"]) is not None):
+                    continue
+                payloads.append(_step_item_payload(entry, step_id))
+                reposted_steps += 1
+        to_post += payloads
+        restored += 1
+    _post_assignments(to_post)
+    if reposted_steps:
+        _metric_inc("orchestration_steps_reposted", reposted_steps)
+    if restored:
+        _metric_inc("orchestration_jobs_restored", restored)
+        logger.info("orchestration_jobs_restored count=%s items_posted=%s steps_reposted=%s",
+                    restored, len(to_post), reposted_steps)
+    return restored
+
+
+# One timer per process. A module reloaded in place (tests) stops the old one.
+_previous_job_timer = globals().get("_job_timer")
+if _previous_job_timer is not None:
+    _previous_job_timer.stop()
+_job_timer = DueTimer(_jobs_next_gate, _on_jobs_due, max_wait=BUS_JOB_TIMER_MAX_WAIT_SECONDS)
+
+
+_restore_jobs()
 
 
 def main():

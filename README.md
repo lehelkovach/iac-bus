@@ -47,13 +47,14 @@ steps; the prompts you give it need not mention the bus at all.
 | `acquire_lock` / `release_lock` / `renew_lock` | lock a file or folder **before** editing it, release it after |
 | `check_lock` | fencing check right before a commit; fails if the lock expired or was taken over |
 | `list_locks` | who is editing what |
-| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease |
+| `claim_work` / `ack_work` / `nack_work` / `renew_work` | take queued tasks under a lease (only unaddressed ones, yours, or your groups'; urgent first; `wait_seconds` long-polls) |
+| `assign_work` | hand a task to the queue: for anyone, one agent (`recipient`) or a group (`group`), with an optional `priority` |
 | `post_message` / `read_messages` | talk to other agents and humans |
 | `request_decision` / `check_decision` | ask a supervisor or human before a risky step |
 | `report_status` | publish state and a one-line summary |
 
 **4. Check it.** `iac-bus-mcp --check` prints the resolved identity and pings
-the bus. In a session, `/mcp` lists `iac-bus` with 14 tools.
+the bus. In a session, `/mcp` lists `iac-bus` with 15 tools.
 
 ## What you get
 
@@ -73,6 +74,10 @@ the bus. In a session, `/mcp` lists `iac-bus` with 14 tools.
   pending decisions, with Approve and Deny buttons.
 
   ![the bus status page: a pending decision with Approve and Deny, locks, runs, status reports](docs/img/ui.png)
+- **Directed work.** A lead can hand an item to one agent (`recipient`) or a
+  group (`group`, declared when a run registers); nobody else can claim it.
+  Work for an agent or group that is not connected waits, listed, instead of
+  being lost.
 - **Wake-ups.** `iac-bus-runner --queue <q> --workdir <repo>` starts a Claude
   Code session per queued item and returns its reply as the result.
 - **Evidence.** Real Claude Code sessions pass the coordination trial 14/14
@@ -107,7 +112,9 @@ A2A agent can join supervised work.
   Card. It offers two skills: `enqueue-work` (a task becomes a work item our
   coding agents claim) and `run-job` (a one-step orchestration job).
 - **Incoming tasks.** `POST /a2a` (JSON-RPC, `A2A-Version: 1.0`) implements
-  `SendMessage`, `GetTask`, `ListTasks` and `CancelTask`. Task state follows
+  `SendMessage`, `GetTask`, `ListTasks` and `CancelTask`. `metadata.queue`
+  picks the queue; `metadata.recipient` / `metadata.group` hand the work to
+  one bus agent or a group. Task state follows
   the work on the bus. A worker's `request_decision` shows up as
   `TASK_STATE_INPUT_REQUIRED`, and the caller's reply goes back as the
   decision. The worker's ack `result` becomes the task's artifact.
@@ -126,7 +133,9 @@ Walkthrough with real output: [`docs/A2A_DEMO.md`](docs/A2A_DEMO.md) (or run
 ## Features
 - Simple REST endpoints for posting and polling messages
 - In-memory retention with size + time limits
-- Queue-style work leasing (claim/ack/nack)
+- Queue-style work leasing (claim/ack/nack) with retries, dead letters and priorities
+- Long-poll claims: idle workers block until work they may take arrives
+- Directed routing: items and messages for one agent or a group
 - Repo path locks with fencing tokens (acquire/renew/release/validate)
 - Optional bearer-token auth
 - Systemd service deployment
@@ -174,6 +183,17 @@ curl -X POST http://<BUS_IP>:8091/bus/queues/claim \
   -H "Content-Type: application/json" \
   -d '{"queue":"work","worker":"agent-a","lease_seconds":60}'
 ```
+A claim takes the highest-`priority` item first (an integer from -100 to 100
+set on the post, default 0), oldest first among equals. Add `"wait_seconds":
+25` (capped by `BUS_WAIT_SECONDS_MAX`) to long-poll: an idle worker blocks
+until an item it may take arrives instead of polling, and one new item wakes
+exactly one waiting worker.
+```bash
+# urgent work goes ahead of everything already queued at priority 0
+curl -X POST http://<BUS_IP>:8091/bus/messages -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channel":"work","queue":"work","priority":9,"message":{"task":"hotfix"}}'
+```
 
 ### Ack queue message
 ```bash
@@ -191,14 +211,106 @@ curl -X POST http://<BUS_IP>:8091/bus/queues/nack \
   -d '{"queue":"work","worker":"agent-a","message_id":"<ID>","lease_id":"<LEASE_ID>","requeue":true}'
 ```
 
+### Retries and dead letters
+Each claim is an attempt. A nack or an expired lease retries the item (after a
+backoff when `BUS_QUEUE_RETRY_BASE_SECONDS` or the nack's `delay_seconds` is
+set) until it reaches `max_attempts` (per item, default
+`BUS_QUEUE_MAX_ATTEMPTS`=10); then it becomes a dead letter, announced on
+channel `queues`, kept, and redrivable. Nack with `"count_attempt": false` for
+work you never started (its files were locked). Queued work is never evicted
+by the message cap; a full queue answers `429`.
+```bash
+curl "http://<BUS_IP>:8091/bus/queues/dead?queue=work" -H "Authorization: Bearer $BUS_API_TOKEN"
+curl -X POST http://<BUS_IP>:8091/bus/queues/redrive -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"queue":"work"}'   # or "message_ids":[...]
+```
+
+### Directed routing (hand work to one agent or a group)
+Set `recipient` (an agent's handle, or one run's actor `handle#abc123`) and/or
+`group` on a message or queue item. Groups are declared when a run registers.
+Claims and reads honour the address, using the identity the bus derives from
+the run token (a shared-token caller claims unaddressed work only, and reads
+everything). Unaddressed items work as before.
+```bash
+# a reviewer joins the "reviewers" group when it registers
+curl -X POST http://<BUS_IP>:8091/agents/register -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"handle":"reviewer-1","groups":["reviewers"]}'
+# the lead hands an item to that group; the reply says whether any member is live
+curl -X POST http://<BUS_IP>:8091/bus/messages -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channel":"work","queue":"work","group":"reviewers","message":{"task":"review PR 7"}}'
+# -> {"message": {...}, "routable": true}
+# items whose agent or group has no live run wait here (never dropped)
+curl "http://<BUS_IP>:8091/bus/queues/unroutable?queue=work" -H "Authorization: Bearer $BUS_API_TOKEN"
+# the sender (or the operator) re-addresses one
+curl -X POST http://<BUS_IP>:8091/bus/queues/route -H "Authorization: Bearer $BUS_API_TOKEN" \
+  -H "Content-Type: application/json" -d '{"queue":"work","message_id":"<ID>","recipient":"reviewer-1"}'
+```
+MCP: `BUS_AGENT_GROUPS=reviewers` joins groups; `assign_work(queue, task,
+recipient=, group=)` hands work out. Runner: `--group reviewers`.
+
+### Swarm harness
+`python scripts/swarm_harness.py --agents 8 --items 120` starts a throwaway bus
+process and runs 8 agents (each with its own run token) through 120 items over
+HTTP: path-lock contention, one agent that crashes holding a lease, one that
+stalls past its lease and then tries to ack, and poison items that always
+fail. It exits non-zero unless every good item has exactly one effect and one
+ack, every poison item is dead-lettered, no two agents were inside one path
+at once, the late ack was refused and no work is left. By default the lead
+also hands 8 items to one agent, 16 to a 3-agent group, and 1 to a group
+nobody is in (it must wait, listed as unroutable, until the lead re-addresses
+it halfway through); no routed item may ever reach another agent
+(`--direct/--grouped/--group-size/--unroutable`, `0` to turn off). `--url/--token` points
+it at any bus. Runs in this repo's dev container (2026-12-12, one run each,
+memory store unless noted; readings, not a benchmark):
+
+| agents / items / paths | good items done exactly once | poison dead-lettered | lock refusals | late acks refused | time |
+| --- | --- | --- | --- | --- | --- |
+| 8 / 120 / 3 | 116 / 116 | 4 / 4 | 330 | 1 / 1 | 2.9 s |
+| 8 / 120 / 3 (SQLite) | 116 / 116 | 4 / 4 | 298 | 1 / 1 | 3.7 s |
+| 32 / 1000 / 16 (2 crashers, 2 zombies) | 990 / 990 | 10 / 10 | 1140 | 2 / 2 | 20.6 s |
+| 8 / 120 / 3 + 25 routed (memory) | 141 / 141, 0 misrouted | 4 / 4 | 341 | 1 / 1 | 4.5 s |
+| 8 / 120 / 3 + 25 routed (SQLite) | 141 / 141, 0 misrouted | 4 / 4 | 332 | 1 / 1 | 4.8 s |
+
+`--scenario fanout` runs one orchestration job instead: a `map` step fanned
+out into `--children` items (default 60, 2 of them poison, `min_success` 58)
+and a `reduce` step that receives the join, across 8 long-polling agents
+(one crashes holding a child). With `--store sqlite --restart` the bus is
+killed (SIGKILL) once half the children are acked and started again on the
+same file. It exits non-zero unless every good child's side effect happened
+exactly once, the join holds each child's result from that effect in input
+order, the poison children are the step's failed children and the only dead
+letters, `reduce` ran once with the full join, and the job completed. Five
+SQLite restart runs (2026-12-12, dev container): 58 / 58 children exactly
+once, 2 / 2 poison dead-lettered, 20–29 children still to do at the kill,
+0.16–0.23 s down, 13–14 agent calls cut and retried, about 6.2 s each; in
+one run an ack landed just before the kill and its reply was lost, and the
+child was still joined once.
+
+`--scenario mixed` runs one job that mixes plain steps, a 40-child fan-out
+and two time gates: `plan` -> `map` (fan-out) and three slow `lint-*` steps
+-> `settle` (2 s after `map` completes, a `min_delay_seconds` gate) ->
+`publish` (`not_before_ts` 8 s after the post). With `--store sqlite
+--restart --gate-restart` the bus is SIGKILLed halfway through the fan-out
+(the lint steps are leased at that moment) and again while `publish` waits
+for its time. It exits non-zero unless every step and child had exactly one
+side effect and one ack, the job completed, and both gated steps were posted
+(the bus's own timestamp) not before their gate and within 1 s of it although
+nothing else was happening in the job then. Five runs (2026-12-12, dev
+container): 40 / 40 children and 6 / 6 steps exactly once, 19–20 children
+and 3 plain steps in flight at the first kill, the second kill 1.8–1.9 s
+before the gate, 0.22–0.27 s down, gate lag 0.001–0.003 s, about 10.1 s each.
+
 ### Health check
 ```bash
 curl http://<BUS_IP>:8091/health
 ```
 
 Returns `status=ok` plus ops gauges: `uptime_seconds`, `messages_retained`,
-`queue_pending_count`, `queue_leased_count`, `jobs_active`, `version`,
-`git_sha` (when set), and `process_rss_bytes` when available.
+`queue_pending_count`, `queue_leased_count`, `jobs_active`, `jobs_running`, `jobs_durable`,
+`jobs_next_gate_in_seconds` (the next time gate of any job, or null), `version`,
+`git_sha` (when set), `queue_dead_count`, `queue_unroutable_count` (addressed
+items with no live member), and `process_rss_bytes` when available.
 
 ### Metrics (JSON)
 ```bash
@@ -206,7 +318,9 @@ curl http://<BUS_IP>:8091/metrics
 ```
 
 Counters (`messages_posted`, `messages_polled`, `queue_claims`/`acks`/`nacks`,
-`orchestration_jobs`/`dispatches`), gauges (`messages_in_memory`,
+`queue_lease_expiries`, `queue_dead_lettered`, `queue_redriven`, `queue_full_refusals`,
+`queue_claim_requests`/`waits`/`wait_timeouts`/`handoffs`,
+`orchestration_jobs`/`dispatches`/`children_posted`/`children_done`/`children_failed`/`jobs_restored`), gauges (`messages_in_memory`,
 `jobs_in_memory`, `leased_messages`), and rolling avg timers
 (`post_latency_ms_avg`, `poll_latency_ms_avg`, `claim_latency_ms_avg`).
 `/health` and `/metrics` do not require auth.
@@ -256,7 +370,14 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `BUS_MAX_MESSAGES` | `500` | Max retained messages |
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
 | `BUS_QUEUE_LEASE_SECONDS` | `60` | Default queue lease seconds |
-| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` long-poll and lock waits |
+| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` on message reads, claims and lock waits |
+| `BUS_CLAIM_WAIT_TICK_SECONDS` | `1` | A long-polling claim re-checks its queue at least this often (safety net) |
+| `BUS_JOB_TIMER_MAX_WAIT_SECONDS` | `5` | The orchestration timer sleeps until the next time gate, at most this long at a time |
+| `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
+| `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
+| `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |
+| `BUS_QUEUE_MAX_ITEMS` | `10000` | Pending + leased items per queue before new work gets `429` (`0` = no limit) |
+| `BUS_DEAD_LETTER_RETENTION_SECONDS` | `604800` | How long dead letters are kept |
 | `BUS_LOCK_TTL_DEFAULT_SECONDS` | `300` | Lock lease when `ttl_seconds` is omitted |
 | `BUS_LOCK_TTL_MAX_SECONDS` | `3600` | Cap for lock `ttl_seconds` |
 | `BUS_RUN_TTL_DEFAULT_SECONDS` | `3600` | Run expiry after last use |
@@ -271,9 +392,10 @@ and runs go through the configured store (durable with `IAC_BUS_STORE=sqlite`).
 | `IAC_BUS_STORE` | `memory` | Storage backend: `memory` (state lost on restart) or `sqlite` |
 | `IAC_BUS_DB` | `iac-bus.db` | SQLite file path when `IAC_BUS_STORE=sqlite` (parent dir is created) |
 
-With `IAC_BUS_STORE=sqlite`, messages, queue leases and agent registrations
-survive a restart; orchestration job state and `/metrics` counters stay
-in-process. The HTTP API is identical in both modes.
+With `IAC_BUS_STORE=sqlite`, messages, queue leases, agent registrations,
+locks, runs, A2A tasks and orchestration jobs (with their fan-out children
+and results) survive a restart; `/metrics` counters stay in-process. The
+HTTP API is identical in both modes.
 
 ## Local Run
 ```bash
@@ -370,6 +492,7 @@ JSON schema definitions for the message protocol and queue endpoints live in
 Protocol v1.1 adds orchestration message types:
 - `orchestration.job`
 - `orchestration.step.assign`
+- `orchestration.child.assign` (one fan-out child; posted by the bus)
 - `orchestration.step.status`
 
 ## Universal Agent Contract
@@ -443,6 +566,61 @@ Example:
   ]
 }
 ```
+
+### Fan-out / fan-in
+
+A step with `fan_out.inputs` splits into one queue item per input
+(`orchestration.child.assign`, at most `BUS_FANOUT_MAX_CHILDREN`, default
+1000). Children are ordinary queue items: the step's queue, priority and
+`metadata.recipient`/`group` apply, and so do leases, retries and dead
+letters (`fan_out.max_attempts`). A worker finishes a child by acking it with
+a `result` (compact JSON, at most `fan_out.result_max_bytes`, default 4096;
+larger is refused with 413 and the child stays leased). Steps that depend on
+the fan-out step get the join in their item under `fan_in`:
+
+```json
+{"job_id": "squares", "steps": [
+  {"id": "map", "queue": "workers",
+   "fan_out": {"inputs": [{"n": 1}, {"n": 2}, {"n": 3}], "min_success": 2, "max_attempts": 3}},
+  {"id": "reduce", "queue": "workers", "depends_on": ["map"]}
+]}
+```
+
+Partial failure: a dead-lettered child has failed. The step completes when
+no child is still out and at least `min_success` (default: all) were acked;
+it fails as soon as more than `count - min_success` have failed, without
+waiting for the rest: unclaimed children are withdrawn, a leased one may
+finish but is not joined, and the steps that needed it are skipped, so the
+job ends (`failed`) instead of hanging. A dead child redriven before the step
+resolves is waited for again. `GET /bus/orchestration/jobs/<id>` shows
+`status` (running/completed/failed/canceled), step counts, and per fan-out
+step the done/failed/pending counts, the failed children and the results in
+input order (`?results=false` leaves them out). A fan-out step cannot be
+marked `completed` by a status message (409); `failed`/`skipped` aborts it.
+
+With SQLite, jobs survive a restart: a child leased before the restart stays
+leased to its worker, a child acked before it is never handed out again (the
+ack and its result are written in one transaction), and children whose item
+went missing are posted again under the same id. `python
+scripts/swarm_harness.py --scenario fanout --store sqlite --restart` kills
+the bus halfway through a 60-child job and checks all of that.
+
+Plain steps are restart-safe the same way: a step's item id is derived from
+the job and the step, and the job record notes when it is acked (in the
+ack's transaction). After a restart a leased item stays with its worker, a
+dead-lettered one fails the step, and a lost one that was never acked is
+posted again under its id; an acked one never comes back. A plain step still
+completes by its `orchestration.step.status` message; a dead-lettered item
+now fails the step at once (its dependents are skipped) instead of leaving
+the job running, and the unclaimed item of a step that already finished
+(status message, timeout) is withdrawn.
+
+Time gates are kept by a timer: a step with `not_before_ts`, a dependency
+with `min_delay_seconds`, and a pending step's `deadline_ts` take effect when
+their time comes, with no other job event needed, on both stores and after
+a restart. The timer is one thread that sleeps until the earliest gate (at
+most `BUS_JOB_TIMER_MAX_WAIT_SECONDS`, default 5, at a time) and does not
+run while no job waits for the clock.
 
 ## Agent Collaboration Guide (Master / Slave / Sibling)
 

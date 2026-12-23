@@ -305,6 +305,164 @@ else
   bad "A2A round trip (task=${task_id:-none} state=${a2a_state:-none})"
 fi
 
+# 12) directed routing: an item for one group reaches a member only
+ROUTE_QUEUE="smoke-route-$$"
+ROUTE_GROUP="smoke-group-$$"
+run_auth() {
+  printf 'Authorization: Bearer %s' "$(lock_body "$(lock_post /agents/register "$1")" | json_get 'd.get("run_token","")')"
+}
+OUTSIDER_AUTH="$(run_auth '{"handle":"smoke-outsider","run_ttl_seconds":120}')"
+MEMBER_AUTH="$(run_auth "{\"handle\":\"smoke-member\",\"run_ttl_seconds\":120,\"groups\":[\"${ROUTE_GROUP}\"]}")"
+route_post="$(lock_body "$(lock_post /bus/messages "{\"channel\":\"${CHANNEL}\",\"queue\":\"${ROUTE_QUEUE}\",\"group\":\"${ROUTE_GROUP}\",\"message\":\"for the group\"}")")"
+route_id="$(printf '%s' "${route_post}" | json_get 'd.get("message",{}).get("id","")')"
+route_flag="$(printf '%s' "${route_post}" | json_get 'd.get("routable")')"
+route_claim() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST "${BUS_URL}/bus/queues/claim" -H "$1" \
+    -H 'Content-Type: application/json' -d "{\"queue\":\"${ROUTE_QUEUE}\",\"lease_seconds\":30}"
+}
+outsider_code="$(route_claim "${OUTSIDER_AUTH}")"
+member_item="$(curl -sS -X POST "${BUS_URL}/bus/queues/claim" -H "${MEMBER_AUTH}" -H 'Content-Type: application/json' \
+  -d "{\"queue\":\"${ROUTE_QUEUE}\",\"lease_seconds\":30}")"
+member_got="$(printf '%s' "${member_item}" | json_get 'd.get("message",{}).get("id","")')"
+member_lease="$(printf '%s' "${member_item}" | json_get 'd.get("message",{}).get("lease_id","")')"
+curl -sS -o /dev/null -X POST "${BUS_URL}/bus/queues/ack" -H "${MEMBER_AUTH}" -H 'Content-Type: application/json' \
+  -d "{\"queue\":\"${ROUTE_QUEUE}\",\"message_id\":\"${member_got}\",\"lease_id\":\"${member_lease}\"}"
+for auth in "${OUTSIDER_AUTH}" "${MEMBER_AUTH}"; do
+  curl -sS -o /dev/null -X POST "${BUS_URL}/agents/runs/end" -H "${auth}" -H 'Content-Type: application/json' -d '{}'
+done
+if [[ "${route_flag}" == "True" && "${outsider_code}" == "204" && -n "${route_id}" && "${member_got}" == "${route_id}" ]]; then
+  ok "group-addressed item: outsider gets nothing (204), member claims it"
+else
+  bad "directed routing (routable=${route_flag} outsider=${outsider_code} member_got=${member_got:-none} want=${route_id:-none})"
+fi
+
+# 13) claim long-poll: a waiting claim is handed an item posted while it waits
+LP_QUEUE="smoke-longpoll-$$"
+lp_result="$(
+  LP_QUEUE="${LP_QUEUE}" LP_CHANNEL="${CHANNEL}" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, threading, time, urllib.request
+base, token, queue = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["LP_QUEUE"]
+def post(path, body):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+out = {}
+def waiter():
+    started = time.time()
+    status, body = post("/bus/queues/claim", {"queue": queue, "worker": "smoke-waiter", "lease_seconds": 30,
+                                              "wait_seconds": 10})
+    out.update(status=status, elapsed=round(time.time() - started, 3),
+               got=(body or {}).get("message", {}).get("message"))
+t = threading.Thread(target=waiter)
+t.start()
+time.sleep(0.5)
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "late plain"})
+t.join(15)
+# priority: an urgent item posted after a plain one is claimed first
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "plain"})
+post("/bus/messages", {"channel": os.environ["LP_CHANNEL"], "queue": queue, "message": "urgent", "priority": 9})
+order = []
+for _ in range(2):
+    status, body = post("/bus/queues/claim", {"queue": queue, "worker": "smoke-prio", "lease_seconds": 30})
+    msg = body["message"]
+    order.append(msg["message"])
+    post("/bus/queues/ack", {"queue": queue, "message_id": msg["id"], "worker": "smoke-prio", "lease_id": msg["lease_id"]})
+out["order"] = order
+print(json.dumps(out))
+PY
+)"
+lp_ok="$(printf '%s' "${lp_result}" | json_get 'd.get("status")==200 and d.get("got")=="late plain" and 0.3<=d.get("elapsed",0)<5')"
+if [[ "${lp_ok}" == "True" ]]; then
+  ok "POST /bus/queues/claim wait_seconds=10 handed an item posted while waiting"
+else
+  bad "claim long-poll (${lp_result})"
+fi
+prio_order="$(printf '%s' "${lp_result}" | json_get '",".join(d.get("order",[]))')"
+if [[ "${prio_order}" == "urgent,plain" ]]; then
+  ok "priority 9 item claimed before an older priority 0 item"
+else
+  bad "priority order expected urgent,plain got ${prio_order}"
+fi
+
+# 14) fan-out / fan-in: a job splits into 3 children; acks with results join
+#     into the next step's item, in input order
+FO_QUEUE="smoke-fanout-$$"
+fo_result="$(
+  FO_QUEUE="${FO_QUEUE}" FO_JOB="smoke-fanout-$$" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, urllib.request
+base, token, queue, job_id = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["FO_QUEUE"], os.environ["FO_JOB"]
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+job = {"job_id": job_id, "steps": [
+    {"id": "map", "queue": queue, "fan_out": {"inputs": [{"n": 1}, {"n": 2}, {"n": 3}]}},
+    {"id": "reduce", "queue": queue, "depends_on": ["map"]}]}
+call("/bus/messages", {"type": "orchestration.job", "sender": "smoke", "message": {"job": job}})
+out = {"children": 0}
+for _ in range(4):
+    status, body = call("/bus/queues/claim", {"queue": queue, "worker": "smoke-fanout", "lease_seconds": 30})
+    if status != 200:
+        break
+    item = body["message"]
+    ack = {"queue": queue, "message_id": item["id"], "worker": "smoke-fanout", "lease_id": item["lease_id"]}
+    if item["type"] == "orchestration.child.assign":
+        out["children"] += 1
+        ack["result"] = item["message"]["input"]["n"] * 10
+    else:
+        out["fan_in"] = item["message"].get("fan_in", {}).get("map", {}).get("results")
+    call("/bus/queues/ack", ack)
+call("/bus/messages", {"type": "orchestration.step.status", "sender": "smoke",
+                       "message": {"job_id": job_id, "step_id": "reduce", "status": "completed"}})
+out["status"] = call("/bus/orchestration/jobs/" + job_id)[1].get("status")
+print(json.dumps(out))
+PY
+)"
+fo_ok="$(printf '%s' "${fo_result}" | json_get 'd.get("children")==3 and d.get("fan_in")==[10,20,30] and d.get("status")=="completed"')"
+if [[ "${fo_ok}" == "True" ]]; then
+  ok "fan-out job: 3 children acked with results, joined in order into the next step"
+else
+  bad "fan-out job (${fo_result})"
+fi
+
+# 15) time gate: a step with not_before_ts 1 s ahead is dispatched by the
+#     bus's timer with no other job event; a long-poll claim gets it on time
+TG_QUEUE="smoke-gate-$$"
+tg_result="$(
+  TG_QUEUE="${TG_QUEUE}" TG_JOB="smoke-gate-$$" BUS_URL="${BUS_URL}" BUS_API_TOKEN="${BUS_API_TOKEN}" python3 - <<'PY'
+import json, os, time, urllib.request
+base, token, queue, job_id = os.environ["BUS_URL"], os.environ["BUS_API_TOKEN"], os.environ["TG_QUEUE"], os.environ["TG_JOB"]
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status, (json.load(resp) if resp.status != 204 else None)
+gate = time.time() + 1.0
+call("/bus/messages", {"type": "orchestration.job", "sender": "smoke", "message": {"job": {
+    "job_id": job_id, "steps": [{"id": "later", "queue": queue, "not_before_ts": gate}]}}})
+out = {"early": call("/bus/queues/claim", {"queue": queue, "worker": "smoke-gate", "lease_seconds": 30})[0]}
+status, body = call("/bus/queues/claim", {"queue": queue, "worker": "smoke-gate", "lease_seconds": 30,
+                                          "wait_seconds": 5})
+if status == 200:
+    item = body["message"]
+    out["step"] = item["message"]["step"]["id"]
+    out["lag"] = round(item["ts"] - gate, 3)
+    call("/bus/queues/ack", {"queue": queue, "message_id": item["id"], "worker": "smoke-gate",
+                             "lease_id": item["lease_id"]})
+print(json.dumps(out))
+PY
+)"
+tg_ok="$(printf '%s' "${tg_result}" | json_get 'd.get("early")==204 and d.get("step")=="later" and 0 <= d.get("lag", -1) < 1.0')"
+if [[ "${tg_ok}" == "True" ]]; then
+  ok "time-gated step: not handed out early, dispatched by the timer on time"
+else
+  bad "time-gated step (${tg_result})"
+fi
+
 echo
 echo "Smoke summary: ${pass} passed, ${fail} failed"
 if [[ "${fail}" -ne 0 ]]; then

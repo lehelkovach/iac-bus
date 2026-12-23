@@ -146,21 +146,220 @@ curl "http://127.0.0.1:8091/bus/messages?channel=ops&limit=100&wait_seconds=10" 
 ```
 
 ### Queues: POST /bus/queues/claim, /ack, /nack, /renew
-`claim {"queue", "worker", "lease_seconds"?}` leases the oldest pending item
-(`204` when empty). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
+`claim {"queue", "worker", "lease_seconds"?, "wait_seconds"?}` leases the
+highest-priority pending item that is due, oldest first among equals (`204`
+when none is; see **Priority** and **Long-poll claims** below). `ack {"queue", "message_id", "worker", "lease_id", "result"?}`
 removes it (`result` becomes an A2A artifact). `nack {..., "requeue": true|false,
-"reason"?}` hands it back or drops it. `renew {"queue", "message_id", "worker",
+"reason"?, "delay_seconds"?, "count_attempt"?}` hands it back (see below) or,
+with `requeue: false`, dead-letters it. `renew {"queue", "message_id", "worker",
 "lease_id", "lease_seconds"?}` extends a live lease and returns the new
 `lease_until`; `409` when the lease expired or the worker or lease id does not
 match, `404` when the message is gone. The runner and the bridge renew every
 third of the lease while a task runs; the MCP tool is `renew_work`.
+
+**Attempts, backoff and dead letters.** Every queue item carries `attempts`
+(deliveries so far), `max_attempts` (from the post body, else
+`BUS_QUEUE_MAX_ATTEMPTS`, default 10; `0` means no limit) and `not_before`.
+Each claim is an attempt. A nack, or a lease that expires, fails the attempt:
+the item is retried, or, once `attempts` reaches `max_attempts`, it becomes a
+**dead letter** (`status: "dead"`, with `dead_reason` `max attempts reached` or
+`rejected`, and `last_error`, the nack reason or `lease expired`). Dead letters
+are never claimed again and never silently dropped; each one is announced on
+channel `queues` as `queue.dead_lettered`, and an A2A task it carried fails.
+
+- A nack retries after `delay_seconds` if given, else after
+  `BUS_QUEUE_RETRY_BASE_SECONDS` × 2^(attempts−1), capped at
+  `BUS_QUEUE_RETRY_MAX_SECONDS` (base `0`, the default, retries at once).
+  An expired lease is retried at once; the lease was the wait.
+- `count_attempt: false` hands back work that was never tried (for example,
+  its files were locked), so contention does not walk good work toward the
+  dead-letter limit. The A2A bridge does this on a busy path; the MCP tool is
+  `nack_work(untried=true, retry_after_seconds=...)`.
+- A late ack from a worker whose lease expired is refused (`409`, or `404`
+  once the redelivered item was acked): the lease id is the queue's fence.
+
+`GET /bus/queues/dead?queue=<q>&limit=<n>` lists dead letters (`{"queue",
+"messages", "count"}`). `POST /bus/queues/redrive {"queue", "message_ids"?}`
+returns them (all, or the named ones) to the queue with `attempts` reset and
+`redriven` counted. Both need the queue in the caller's grants.
+
+**Queued work is not evicted.** `BUS_MAX_MESSAGES` and `BUS_RETENTION_SECONDS`
+apply to published messages only, so lock events and chatter cannot push work
+out of a queue. A pending item expires only by its own `ttl_seconds`; dead
+letters are kept for `BUS_DEAD_LETTER_RETENTION_SECONDS`. A queue holding
+`BUS_QUEUE_MAX_ITEMS` pending + leased items refuses new work with `429`
+(`queue full`) instead.
+
+**Priority.** A queue item's `priority` is an integer from -100 to 100
+(default 0; anything else is `400`). A claim takes the highest-priority item
+that is due and routed to the caller, oldest first among equals. Priority
+never changes after the post: a nacked, expired, dead-lettered or redriven
+item keeps it and its place. An item backing off after a nack does not block
+lower-priority work that is ready. Orchestration steps carry their
+`priority` onto their queue items (clamped to the range). SQLite keeps it in
+a `priority` column with an index on `(queue, status, priority DESC, seq)`;
+older database files get the column on open, filled from the stored body.
+
+**Long-poll claims.** With `wait_seconds` (number, default `0`, capped at
+`BUS_WAIT_SECONDS_MAX`) a claim that finds nothing the caller may take blocks
+until something it may take turns up, then returns it (`200`), or returns
+`204` when the wait ends. It wakes for a post to the queue, a nack (at once,
+or when its `delay_seconds` is up), a lease that runs out, a redrive, and a
+re-address to the caller; an item routed to someone else neither wakes nor
+satisfies it. Waiters are served one item each in the order they started
+waiting, so one new item wakes exactly one waiter and the rest keep waiting
+(no thundering herd). Nothing is reserved: a claim without `wait_seconds` can
+still take an item first, and every hand-off is an ordinary claim (one lease,
+one attempt). Ending a run releases its waits (`204`). A waiter whose client
+has gone away can still be handed an item; its lease then runs out and the
+item is redelivered, like any claim whose reply is lost. `/health` reports
+`queue_claim_waiters`. Clock-driven wake-ups (a lease or a backoff ending) are
+checked by the longest-waiting caller on each queue, at the due time and at
+least every `BUS_CLAIM_WAIT_TICK_SECONDS` (default 1).
+
+**Directed routing.** A message or queue item may carry `recipient` and/or
+`group`; reads and claims honour them.
+
+- `recipient` is an agent's handle (any run of that agent) or one run's actor
+  (`handle#abc123`, that run only). `group` is a group name. With both set,
+  the caller must match both. Blank means unaddressed: anyone, as before.
+- A run's groups are declared when it is registered (`groups` on
+  `POST /agents/register`, at most 32) and stay fixed for its life: only the
+  registrar (the shared token) decides who receives a group's work.
+- Who the caller is comes from its run token only, never from `worker` or
+  `sender`. A shared-token caller is nobody in particular: its claims get
+  unaddressed items only, and its reads see everything (the operator's view;
+  the shared token can mint a run with any handle anyway).
+- `POST /bus/queues/claim` skips items not addressed to the caller and hands
+  out the oldest one it may take. Routing survives nacks, lease expiry, dead
+  letters and redrive.
+- `GET /bus/messages` (with a run token) returns unaddressed messages, those
+  addressed to the caller or its groups, and those it sent; `limit`,
+  `since_id` and long-poll work on that view.
+- An addressed queue item with no live member is **unroutable**: it stays
+  queued (never dropped or dead-lettered for it; a restarted agent registers
+  again, so waiting is the safe default; set `ttl_seconds` on the item if the
+  work is time-bound). The post reply says `"routable": false`;
+  `GET /bus/queues/unroutable?queue=<q>` lists such items with an
+  `unroutable_reason` (without `queue`: every queue, unrestricted callers
+  only); `/health` counts them in `queue_unroutable_count`. A live member is
+  an active run that matches the address and whose grants allow the queue.
+- `POST /bus/queues/route {"queue", "message_id", "recipient"?, "group"?}`
+  re-addresses a pending item (absent or blank clears a field). Only the
+  item's sender (by run token) or a shared-token caller may; `409` if it is
+  leased.
+- Orchestration steps are routed by `metadata.recipient` / `metadata.group`;
+  A2A `SendMessage` by `metadata.recipient` / `metadata.group`.
+
+### Orchestration jobs: POST `orchestration.job`, GET /bus/orchestration/jobs/{id}
+
+A job (`schemas/orchestration.schema.json`) is posted as a message of type
+`orchestration.job` (shared token or an unrestricted run). Each step that is
+ready (dependencies completed, time gates passed, barriers open) becomes a
+queue item, `orchestration.step.assign`, on the step's queue (default
+`orchestration`) with its priority and `metadata.recipient` / `group`. A
+plain step advances by an `orchestration.step.status` message (`running`,
+`completed`, `failed`, `skipped`, `timed_out`; `reason` is kept on failure).
+When a step fails, times out or is skipped, the pending steps that needed it
+(through `depends_on` or an `all_completed` barrier) are skipped, so the job
+ends; an `all_terminal` barrier still opens.
+
+**Fan-out.** A step with `fan_out` splits into one item per entry of
+`fan_out.inputs` (1 to `BUS_FANOUT_MAX_CHILDREN`, default 1000, also capped by
+`BUS_QUEUE_MAX_ITEMS`; each input at most 16384 bytes of JSON). Each child is
+an ordinary queue item of type `orchestration.child.assign` whose `message`
+is `{job_id, step_id, step: {id, title, description, metadata}, child:
+{index, count}, input}`: the step's queue, priority and routing apply, and so
+do leases, nacks, retries and dead letters (`fan_out.max_attempts`, default
+`BUS_QUEUE_MAX_ATTEMPTS`). The step is `running` while its children are out.
+
+- **Finishing a child.** `POST /bus/queues/ack` with a `result` (any JSON, at
+  most `fan_out.result_max_bytes` as compact JSON: default 4096, limit
+  65536). A larger result is refused with `413` and the child stays leased,
+  so the worker can ack again with less. The reply carries `fan_out: {job_id,
+  step_id, index, joined}`; `joined` is false when the step had already
+  resolved (the ack still clears the item). A stale lease cannot finish a
+  child (`409`), and an acked child is gone, so it is joined at most once.
+- **Failing a child.** A child that is dead-lettered (attempts used up, or a
+  nack with `requeue: false`) has failed, with the dead letter's reason. A
+  dead child redriven while its step is still open is waited for again.
+- **Partial-failure policy.** `fan_out.min_success` (0 to N, default N) is
+  how many children must succeed. The step **completes** when no child is
+  still out and at least `min_success` were acked. It **fails** as soon as
+  more than `N - min_success` children have failed, without waiting for the
+  rest: its unclaimed children are withdrawn from the queue, a leased one may
+  finish but is not joined, and its dependents are skipped. It never waits on
+  a child that is not in the queue, so a job cannot hang on lost work.
+- **Fan-in.** A step that depends on fan-out steps gets each one's join in
+  its item, `message.fan_in[step_id]`: `{total, done, failed, pending,
+  canceled, min_success, results, failed_children}`. `results` is in input
+  order, `null` for a child that did not succeed; `failed_children` lists
+  `{index, message_id, error}`.
+- **By hand.** A status message cannot mark a fan-out step `running` or
+  `completed` (`409`); `failed` or `skipped` aborts it (its unclaimed
+  children are withdrawn).
+- **Reposting a job id** replaces the job; the old job's unclaimed children
+  are withdrawn and its leased ones are no longer joined.
+
+`GET /bus/orchestration/jobs/{id}` returns `job` (the spec), `state` (per
+step: status, times, attempts, `reason`), `status` (`running` until every
+step is finished, then `failed` if any step failed or timed out, `canceled`
+if any was skipped, else `completed`), `progress` (steps per status) and,
+for fan-out steps, `fan_out[step_id]` (the join; `?results=false` leaves
+out `results`). `GET /bus/orchestration/jobs/{id}/ready` lists ready steps
+not yet dispatched.
+
+**Restarts (SQLite).** With `IAC_BUS_STORE=sqlite`, jobs are stored in
+`orchestration_jobs` (spec, step states, dispatched steps) and children in
+`orchestration_children` (status, result, worker, by job, step and index;
+indexed by item id); older database files get both tables on open. A child's
+ack deletes its item and stores its result in one transaction. On start the
+bus reloads every job and reconciles each child still out against the queue:
+an item that is pending or leased stays as it is (a worker that held a lease
+across the restart can still renew and ack it), an item that was
+dead-lettered fails the child, and a child whose item is gone without a
+result is posted again under its own id (ids are derived from the job, so a
+re-post cannot duplicate one). Barriers that can resolve are resolved and
+steps that became ready are dispatched. Finished jobs are kept 7 days.
+
+**Plain steps.** A plain step's item has an id derived from the job and the
+step (`step:` + nonce + step id; the job view lists them under `items`:
+`{step_id: {message_id, acked}}`). Its ack deletes the item and records
+`acked` in the job, in one transaction. A plain step still completes only by
+its status message; an ack alone does not complete it. A plain step whose
+item is dead-lettered (attempts used up, or `requeue: false`) **fails** at
+once, with `reason` "its queue item was dead-lettered: ...", and its
+dependents are skipped (before, the job stayed `running`). Redriving that
+item afterwards does not reopen the step. On start the bus reconciles each
+open plain step: an item pending or leased stays, a dead-lettered one fails
+the step, a missing one that was never acked is posted again under its id
+(counter `orchestration_steps_reposted`), and an acked one is never posted
+again, so no step is handed out twice because of a restart. A job record
+written by an older bus has no `items`; its dispatched plain steps are left
+as they were. Reposting a job id now also withdraws the old job's unclaimed
+plain step items, and a plain step that finishes (status message, timeout,
+dead letter) while its item is still unclaimed has the item withdrawn, so
+nobody runs a finished step (a leased item is left to its worker).
+
+**Time gates.** `not_before_ts` (a step is not dispatched before it),
+`depends_on[].min_delay_seconds` (seconds after the dependency completed) and
+`deadline_ts` (a step still pending after it is timed out and its dependents
+skipped) are kept by one timer thread (`job_timer.py`): each job notes its
+next gate whenever it changes, and the thread sleeps until the earliest one
+(at most `BUS_JOB_TIMER_MAX_WAIT_SECONDS` at a time), then dispatches what
+the clock made ready. No other job event is needed. With nothing due the
+thread exits; the next gate starts it again. After a restart (SQLite) the
+restored jobs re-arm it, and gates that passed while the bus was down take
+effect at once. `/health` `jobs_next_gate_in_seconds`; counter
+`orchestration_timer_dispatches`.
 
 ### GET /health
 Returns health plus ops gauges. Does not require authentication.
 Always includes `status=ok` when the process is serving.
 
 Fields include: `uptime_seconds`, `messages_retained`, `queue_pending_count`,
-`queue_leased_count`, `jobs_active`, `locks_held`, `locks_durable`, `version`,
+`queue_leased_count`, `queue_dead_count`, `queue_unroutable_count`, `jobs_active`, `jobs_running`, `jobs_durable`,
+`jobs_next_gate_in_seconds`, `locks_held`, `locks_durable`, `version`,
 `git_sha`, `process_rss_bytes`.
 
 Example:
@@ -172,10 +371,16 @@ curl "http://127.0.0.1:8091/health"
 JSON metrics for tuning and live debug. Does not require authentication.
 
 - counters: `messages_posted`, `messages_polled`, `queue_claims`, `queue_acks`,
-  `queue_nacks`, `queue_renews`, `orchestration_jobs`, `orchestration_dispatches`,
-  `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
+  `queue_nacks`, `queue_renews`, `queue_lease_expiries`, `queue_dead_lettered`,
+  `queue_redriven`, `queue_full_refusals`, `queue_claim_requests`, `queue_claim_waits`,
+  `queue_claim_wait_timeouts`, `queue_claim_handoffs` (items handed to a waiting claim),
+  `orchestration_jobs`, `orchestration_dispatches`, `orchestration_children_posted`,
+  `orchestration_children_done`, `orchestration_children_failed`,
+  `orchestration_jobs_restored`, `orchestration_steps_reposted`, `orchestration_steps_dead_lettered`,
+  `orchestration_timer_dispatches`, `locks_acquired`, `lock_conflicts`, `locks_renewed`, `locks_released`,
   `locks_expired`
-- gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`
+- gauges: `messages_in_memory`, `jobs_in_memory`, `leased_messages`, `locks_held`,
+  `runs_active`, `claim_waiters`
 - timers: rolling averages `post_latency_ms_avg`, `poll_latency_ms_avg`,
   `claim_latency_ms_avg`
 
@@ -353,7 +558,12 @@ token and `BUS_WORK_MESSAGE_ID`, runs `claude -p` in `--workdir`, then acks
 with Claude's reply as `result` or nacks without requeue with the reason, and
 ends the agent's run (releasing its locks). The agent never receives the
 shared token. Options: `--model`, `--allow` (extra tool permissions),
-`--agent-timeout`, `--lease` (renewed while the agent runs), `--once`, `--max-items`.
+`--agent-timeout`, `--lease` (renewed while the agent runs), `--once`, `--max-items`,
+`--group` (repeatable, or `RUNNER_GROUPS`: the runner's run joins these
+routing groups, so it also takes work addressed to them). When idle it
+long-polls its claims (`--wait`, default 25 s, split across its queues)
+instead of polling; against a bus that answers at once it falls back to
+sleeping `--poll` seconds between passes.
 
 #### Outbound bridge (`scripts/a2a_bridge.py`)
 Claims items from every registered agent's `outbound_queue`, locks the item's
@@ -368,8 +578,9 @@ Registers an agent and starts a run for it. Needs the shared token (or an
 open bus); a run token gets `403`.
 
 Request: `{"handle", "role"?, "purpose"?, "medium"?: web|slack|ide|api|automation|other,
-"session_id"?, "run_ttl_seconds"? (default 3600, capped at 86400)}`. `handle` is
-1-128 characters of letters, digits and `._:@/+-`.
+"session_id"?, "run_ttl_seconds"? (default 3600, capped at 86400), "grants"?,
+"groups"?}`. `handle` and each group are 1-128 characters of letters, digits
+and `._:@/+-`. `groups` (at most 32) are the routing groups the run belongs to.
 
 `201`: `{"success": true, "agent": {...}, "run": {...}, "actor", "run_token"}`.
 The agent record and the run go through the configured store (both survive a
@@ -406,7 +617,15 @@ locks are released (`lock.released` events). Returns `locks_released`.
 | `BUS_API_TOKEN` | empty | Bearer token |
 | `BUS_MAX_MESSAGES` | `500` | Max retained messages |
 | `BUS_RETENTION_SECONDS` | `3600` | Message retention window |
-| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for long-poll and lock `wait_seconds` |
+| `BUS_WAIT_SECONDS_MAX` | `30` | Cap for `wait_seconds` on message reads, claims and lock acquires |
+| `BUS_CLAIM_WAIT_TICK_SECONDS` | `1` | A long-polling claim re-checks its queue at least this often (safety net; wake-ups are event-driven) |
+| `BUS_QUEUE_MAX_ATTEMPTS` | `10` | Deliveries per queue item before it is dead-lettered (`0` = no limit); per item: `max_attempts` |
+| `BUS_QUEUE_RETRY_BASE_SECONDS` | `0` | Nack backoff: retry after base × 2^(attempts−1) (`0` = retry at once) |
+| `BUS_QUEUE_RETRY_MAX_SECONDS` | `300` | Cap for the nack backoff |
+| `BUS_QUEUE_MAX_ITEMS` | `10000` | Pending + leased items per queue before new work gets `429` (`0` = no limit) |
+| `BUS_DEAD_LETTER_RETENTION_SECONDS` | `604800` | How long dead letters are kept |
+| `BUS_FANOUT_MAX_CHILDREN` | `1000` | Most children one fan-out step may split into (also capped by `BUS_QUEUE_MAX_ITEMS`) |
+| `BUS_JOB_TIMER_MAX_WAIT_SECONDS` | `5` | The orchestration timer sleeps until the next time gate, at most this long at a time |
 | `BUS_LOCK_TTL_DEFAULT_SECONDS` | `300` | Lock lease when `ttl_seconds` is omitted |
 | `BUS_LOCK_TTL_MAX_SECONDS` | `3600` | Cap for lock `ttl_seconds` |
 | `BUS_RUN_TTL_DEFAULT_SECONDS` | `3600` | Run expiry after last use when `run_ttl_seconds` is omitted |
@@ -425,7 +644,8 @@ locks are released (`lock.released` events). Returns `locks_released`.
 ## Runtime Behavior
 - Messages are pruned on insert and on read.
 - Retention is enforced by time (`BUS_RETENTION_SECONDS`) and size
-  (`BUS_MAX_MESSAGES`).
+  (`BUS_MAX_MESSAGES`) on published messages. Queue items leave only by ack,
+  their own `ttl_seconds`, or dead-letter retention.
 - `limit` is capped at `200`.
 - Without `since_id`, the newest `limit` messages are returned.
 - With `since_id`, the OLDEST `limit` messages strictly after it are returned,
@@ -613,6 +833,16 @@ python3 -m venv venv
 ./venv/bin/pytest
 ```
 
+`scripts/swarm_harness.py` drives a bus with many agents at once and checks
+that every item is done exactly once (see README, "Swarm harness").
+`tests/test_swarm.py` runs it with 8 agents against a real bus process, on
+both stores. `--scenario fanout` runs one fan-out job instead (60 children,
+two poison, a crashing agent), and with `--store sqlite --restart` kills the
+bus with SIGKILL halfway through and starts it again on the same file.
+`--scenario mixed` runs a job of plain steps, a fan-out and two time gates;
+`--store sqlite --restart --gate-restart` kills the bus mid fan-out and again
+while a gated step waits for its time.
+
 ## Troubleshooting
 - `401 Unauthorized`: check `BUS_API_TOKEN` and the `Authorization` header.
 - `400 message required`: ensure the POST body includes a non-empty `message`.
@@ -621,9 +851,8 @@ python3 -m venv venv
 ## Limitations
 - By default messages are stored only in memory; restarts clear all data.
   Set `IAC_BUS_STORE=sqlite` (and `IAC_BUS_DB`) to persist messages, queue
-  leases, agent registrations, path locks, runs and A2A tasks across
-  restarts. Orchestration job state is in memory in both modes, so an A2A
-  `run-job` task stops following its step after a restart.
+  leases, agent registrations, path locks, runs, A2A tasks and orchestration
+  jobs (with fan-out children and results) across restarts.
 - If you run multiple processes (for example, gunicorn with multiple workers)
   with the default memory store, each process maintains its own message
   list. With the SQLite store, workers share the database file, but the
@@ -648,8 +877,13 @@ All items below are **Planned** unless explicitly marked otherwise.
 - Identity and presence tracking
 - Roles and hierarchy for supervisor/subordinate agents
 - Agent-purpose declaration (`dispatcher`, `coder`, `reviewer`, `observer`)
-- Directed routing and group addressing
-- Work leasing and acknowledgements
+- Directed routing and group addressing (**Done**: `recipient` / `group` on
+  reads and claims, groups declared at registration, unroutable listing,
+  re-addressing)
+- Work leasing and acknowledgements (**Done**: leases, renew, retries with
+  backoff, dead letters and redrive)
+- Fan-out / fan-in jobs (**Done**: one step split into N queue items with a
+  barrier, `min_success`, joins handed to dependent steps, durable on SQLite)
 - Conversation threads
 
 ### Source and Medium Awareness

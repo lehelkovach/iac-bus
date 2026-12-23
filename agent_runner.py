@@ -17,7 +17,12 @@ piece (identity plan rung ID6). For every item it claims it:
    still holds; posts running / completed / failed on the ``status`` channel.
 
 The runner holds the queue lease and renews it while the agent runs, so a
-task may outlive ``--lease``; several runners can share a queue.
+task may outlive ``--lease``; several runners can share a queue. When there
+is no work it long-polls the bus (``wait_seconds`` on the claim, ``--wait``)
+instead of polling: an idle runner makes about one claim call per wait, and
+picks an item up as soon as it is posted. With several queues it waits on
+each in turn. A bus too old to wait answers at once; the runner then sleeps
+``--poll`` seconds between passes, as before.
 
   BUS_URL=https://bus.example BUS_API_TOKEN=... \\
     iac-bus-runner --queue repo-tasks --workdir ~/src/my-repo --once
@@ -101,11 +106,17 @@ def parse_claude_output(stdout: str) -> Dict[str, Any]:
     return {}
 
 
+def parse_groups(raw: str) -> List[str]:
+    """``"reviewers, docs"`` -> ``["reviewers", "docs"]``."""
+    return [g.strip() for g in (raw or "").split(",") if g.strip()]
+
+
 class Runner:
     def __init__(self, bus_url: str, shared_token: str, queues: List[str], workdir: Path, repo: str = "",
                  handle: str = "runner", agent_cmd: str = "claude", model: str = "", lease: int = 3600,
                  agent_timeout: int = 1800, allowed_tools: Optional[List[str]] = None, poll: float = 5.0,
-                 session: Optional[requests.Session] = None):
+                 session: Optional[requests.Session] = None, groups: Optional[List[str]] = None,
+                 wait: float = 25.0):
         self.bus_url = bus_url.rstrip("/")
         self.shared = BusAPI(bus_url, shared_token, session)
         self.bus = BusAPI(bus_url, shared_token, session)
@@ -119,6 +130,10 @@ class Runner:
         self.agent_timeout = agent_timeout
         self.allowed_tools = allowed_tools or DEFAULT_TOOLS
         self.poll = poll
+        # Long-poll length per idle pass (the bus caps it at BUS_WAIT_SECONDS_MAX).
+        self.wait = wait
+        # Routing groups the runner's run joins: it then also takes work addressed to them.
+        self.groups = list(groups or [])
         self.actor = handle
         self.history: List[Dict[str, Any]] = []
 
@@ -126,37 +141,64 @@ class Runner:
         print(f"[runner] {line}", flush=True)
 
     def start(self) -> "Runner":
-        status, data = self.shared.post("/agents/register", {"handle": self.handle, "role": "runner",
-                                                             "medium": "automation", "run_ttl_seconds": 86400})
+        body: Dict[str, Any] = {"handle": self.handle, "role": "runner", "medium": "automation",
+                                "run_ttl_seconds": 86400}
+        if self.groups:
+            body["groups"] = self.groups
+        status, data = self.shared.post("/agents/register", body)
         if status != 201 or not (data or {}).get("run_token"):
             raise SystemExit(f"could not register the runner's run: {status} {data}")
         self.bus.token = data["run_token"]
         self.actor = data["actor"]
-        self.say(f"running as {self.actor}; queues {self.queues}; workdir {self.workdir}")
+        self.say(f"running as {self.actor}; queues {self.queues}; workdir {self.workdir}"
+                 + (f"; groups {self.groups}" if self.groups else ""))
         return self
 
     def stop(self) -> None:
         self.bus.post("/agents/runs/end", {})
 
+    def _claim(self, queue: str, wait: float = 0) -> Optional[Dict[str, Any]]:
+        body: Dict[str, Any] = {"queue": queue, "worker": self.actor, "lease_seconds": self.lease}
+        if wait > 0:
+            body["wait_seconds"] = wait
+        status, data = self.bus.post("/bus/queues/claim", body)
+        return data["message"] if status == 200 else None
+
     def process_once(self, max_items: int = 0) -> int:
         done = 0
         for queue in self.queues:
             while not max_items or done < max_items:
-                status, data = self.bus.post("/bus/queues/claim", {"queue": queue, "worker": self.actor,
-                                                                   "lease_seconds": self.lease})
-                if status != 200:
+                item = self._claim(queue)
+                if item is None:
                     break
-                self.handle_item(queue, data["message"])
+                self.handle_item(queue, item)
                 done += 1
         return done
+
+    def wait_for_work(self) -> int:
+        """Idle: long-poll each queue in turn (the wait split between them) and
+        do the first item that arrives. Returns 1 if one was done, else 0."""
+        if self.wait <= 0:
+            time.sleep(self.poll)
+            return 0
+        per_queue = max(1.0, self.wait / max(len(self.queues), 1))
+        started = time.monotonic()
+        for queue in self.queues:
+            item = self._claim(queue, wait=per_queue)
+            if item is not None:
+                self.handle_item(queue, item)
+                return 1
+        if time.monotonic() - started < 0.5:
+            time.sleep(self.poll)  # the bus answered at once: it does not long-poll claims
+        return 0
 
     def run_forever(self, max_items: int = 0) -> None:
         total = 0
         while not max_items or total < max_items:
             n = self.process_once(max_items - total if max_items else 0)
-            total += n
             if not n:
-                time.sleep(self.poll)
+                n = self.wait_for_work()
+            total += n
 
     # ------------------------------------------------------------ one item
 
@@ -251,12 +293,19 @@ def main() -> int:
     ap.add_argument("--workdir", default=".", help="repository checkout the agent works in")
     ap.add_argument("--repo", default="", help="lock scope (default: the workdir's folder name)")
     ap.add_argument("--handle", default=os.environ.get("RUNNER_HANDLE", "runner"))
+    ap.add_argument("--group", action="append", default=parse_groups(os.environ.get("RUNNER_GROUPS", "")),
+                    help="routing group to join, so work addressed to it reaches this runner (repeatable; "
+                         "default $RUNNER_GROUPS, comma-separated)")
     ap.add_argument("--agent-cmd", default="claude")
     ap.add_argument("--model", default="")
     ap.add_argument("--lease", type=int, default=3600)
     ap.add_argument("--agent-timeout", type=int, default=1800)
     ap.add_argument("--allow", action="append", default=[],
                     help="extra Claude Code tool permission for the agent, e.g. 'Bash(pytest:*)' (repeatable)")
+    ap.add_argument("--wait", type=float, default=25.0,
+                    help="when idle, long-poll the bus this many seconds per pass (0 = poll every --poll seconds)")
+    ap.add_argument("--poll", type=float, default=5.0,
+                    help="seconds between passes when --wait is 0 or the bus cannot long-poll claims")
     ap.add_argument("--once", action="store_true", help="process what is queued now, then exit")
     ap.add_argument("--max-items", type=int, default=0, help="stop after this many items (0 = no limit)")
     args = ap.parse_args()
@@ -265,7 +314,8 @@ def main() -> int:
         raise SystemExit("set BUS_URL and BUS_API_TOKEN")
     runner = Runner(bus_url, os.environ.get("BUS_API_TOKEN", ""), args.queue, Path(args.workdir), repo=args.repo,
                     handle=args.handle, agent_cmd=args.agent_cmd, model=args.model, lease=args.lease,
-                    agent_timeout=args.agent_timeout, allowed_tools=DEFAULT_TOOLS + args.allow).start()
+                    agent_timeout=args.agent_timeout, allowed_tools=DEFAULT_TOOLS + args.allow,
+                    groups=args.group, wait=args.wait, poll=args.poll).start()
     try:
         if args.once:
             print(f"processed {runner.process_once(args.max_items)} item(s)")

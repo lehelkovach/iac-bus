@@ -1,6 +1,6 @@
 # IAC-Bus progress tracker
 
-_Last updated: 2026-11-05. Dated facts are readings, not standing promises._
+_Last updated: 2026-12-12. Dated facts are readings, not standing promises._
 
 ## Ladder status
 
@@ -11,10 +11,10 @@ The plan of record for identity and coordination is
 | --- | --- | --- |
 | **L0** | HTTP bus, queues, orchestration jobs, local smoke/pytest | **Done** (master) |
 | **L1** | `wait_seconds`, richer `/health` + `/metrics`, structured logs, expanded smoke | **Done** on `dev` (PR #17) |
-| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals) |
+| **L2** | Agent registry + per-run identity (ID1–ID2) | **Partly done** on `dev`: run tokens, bus-derived identity, grants; registry still minimal (no principals). Directed routing by run identity and declared groups merged into `dev` (#36, 2026-12-12) |
 | **L3** | Tasks + dependency invalidation + provenance | Not started |
 | **L4** | Repo/path locks + fencing (ID3) | **Done** on `dev`: in-memory locks, `/bus/locks/*`, fencing `validate` |
-| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; orchestration jobs still in memory; no Postgres, DLQ or event ledger |
+| **L5** | Durable ledger (SQLite→Postgres), retries/DLQ, prod maturity | Partial: SQLite store keeps messages, leases, agents, locks, runs and A2A tasks; retries with backoff, dead letters and redrive on both stores, proven by an 8-agent swarm test over HTTP (2026-12-12); claim long-poll and priority ordering merged (#37, 2026-12-12); fan-out/fan-in jobs with orchestration jobs durable on SQLite and resumed after a restart (#38, 2026-12-12); restart-safe plain steps and a timer for time gates on branch `iac-restart2` (draft PR, 2026-12-12); no Postgres or event ledger |
 
 KeyChain is **out of ladder scope** (not a bus dependency).
 
@@ -32,6 +32,140 @@ its own branch and PR to `dev`, stacked on the previous phase.
 | 2b | Per-run tokens; the bus derives the caller from its token | `claude/iac-bus-p2b-run-tokens-vhy9iw` | **Merged** (#23) |
 | 3 | A2A mapping (design only), then pause for review | `claude/iac-bus-p3-a2a-mapping-vhy9iw` | **Merged** (#24) |
 | 4 | A2A interop (Agent Card, JSON-RPC, card registration, grants, outbound bridge) | `claude/iac-bus-p4-a2a-vhy9iw` | **Merged** (#26; OCI/trial work in #25) |
+
+### Restart-safe plain steps and time gates (2026-12-12, branch `iac-restart2`, draft PR into `dev`)
+
+- A plain step's queue item has an id derived from the job and the step;
+  the job record keeps `items: {step: {message_id, acked}}` and an ack
+  records `acked` in the same transaction that deletes the item. At startup
+  each open plain step is reconciled with the queue: pending/leased stays,
+  dead-lettered fails the step, missing and unacked is re-posted under its
+  id, acked never comes back. Old job records (no `items`) are left alone.
+- A plain step whose item is dead-lettered while the bus runs now fails
+  (reason names the dead letter; dependents skipped, job `failed`); before,
+  the job stayed `running` forever. Reposting a job id withdraws the old
+  job's unclaimed plain items too, and a plain step that finishes (status
+  message, timeout) before its item is claimed has the item withdrawn.
+- Time gates (`not_before_ts`, `min_delay_seconds`, `deadline_ts`) are kept
+  by `job_timer.DueTimer`: one thread that sleeps until the earliest gate of
+  any job (at most `BUS_JOB_TIMER_MAX_WAIT_SECONDS`, default 5), runs only
+  while some gate is ahead, and is re-armed by restored jobs. Timeouts and
+  the skipping of their dependents now happen in one pass (`advance`).
+- Fixed: on restore, a fan-out step whose `not_before_ts` passed while the
+  bus was down had each child posted twice (SQLite refused the second at
+  startup).
+- `/health` `jobs_next_gate_in_seconds`; counters
+  `orchestration_steps_reposted`, `orchestration_steps_dead_lettered`,
+  `orchestration_timer_dispatches`; job view `items`.
+- Harness `--scenario mixed --store sqlite --restart --gate-restart`: plan ->
+  40-child fan-out + 3 slow lint steps -> settle (2 s after the fan-out) ->
+  publish (`not_before_ts` 8 s after the post); SIGKILL mid fan-out (19–20
+  children left, 3 plain steps leased) and again 1.8–1.9 s before the
+  publish gate. Five runs: 40/40 children and 6/6 steps exactly once, job
+  completed, both gated steps posted 0.001–0.003 s after their gate, about
+  10.1 s each. Mutations caught: timer never poked (job never finishes);
+  restore re-posting acked or finished plain step items (steps done 2–3
+  times).
+- Gates: `pytest -q` 467 passed (428 before); `scripts/bus_smoke.sh` 25/25
+  locally on both stores (new: a gated step dispatched by the timer).
+
+### Fan-out / fan-in jobs and durable orchestration (2026-12-12, PR #38, merged into `dev`)
+
+- A step with `fan_out: {inputs, min_success?, max_attempts?, result_max_bytes?}`
+  is dispatched as one `orchestration.child.assign` queue item per input
+  (1..`BUS_FANOUT_MAX_CHILDREN`, default 1000; inputs at most 16 KiB each).
+  Children are ordinary items: the step's queue, priority and routing,
+  leases, retries and dead letters apply.
+- An ack with `result` finishes a child (compact JSON at most
+  `result_max_bytes`, default 4096, limit 65536; larger is `413` and the
+  child stays leased). A dead letter fails it; a redrive before the step
+  resolves reopens it.
+- Policy: the step completes when no child is out and at least
+  `min_success` (default all) succeeded; it fails as soon as more than
+  `N - min_success` have failed (unclaimed children withdrawn, a leased one
+  finishes unjoined). Failed, timed-out or skipped steps now skip their
+  pending dependents, so a job ends instead of hanging (this applies to
+  plain jobs too). Dependent steps get `fan_in[step]` (results in input
+  order, failed children). `GET /bus/orchestration/jobs/{id}` adds `status`,
+  `progress` and per fan-out step the counts and join (`?results=false`).
+  A status message cannot complete a fan-out step (409); failed/skipped
+  aborts it.
+- SQLite: tables `orchestration_jobs` and `orchestration_children` (older
+  files get them on open); a child's ack and its result are one
+  transaction; at startup the bus reloads jobs and reconciles children
+  against the queue (pending/leased stay, dead ones fail, missing ones are
+  re-posted under their derived id). `/health` `jobs_running`,
+  `jobs_durable`; counters `orchestration_children_posted|done|failed`,
+  `orchestration_jobs_restored`.
+- Harness `--scenario fanout`: 60 children (2 poison, `min_success` 58),
+  8 long-polling agents (1 crasher), SIGKILL + restart on SQLite once half
+  the children are acked. Five runs: 58/58 exactly once, 2/2 dead-lettered
+  and listed as the step's failures, 20–29 children left at the kill,
+  0.16–0.23 s down, job completed in about 6.2 s. Mutations caught:
+  re-posting acked children on restore (every acked child run twice), and
+  no restore (job lost).
+- Gates: `pytest -q` 428 passed (371 before); `scripts/bus_smoke.sh` 24/24
+  locally on both stores (new: fan-out job joined into the next step).
+
+### Long-poll claims and priority (2026-12-12, PR #37, merged into `dev`)
+
+- `wait_seconds` on `POST /bus/queues/claim` (capped at
+  `BUS_WAIT_SECONDS_MAX`): with nothing claimable for the caller it blocks
+  until an item routed to it is posted, nacked back, redriven or re-addressed
+  to it, or a lease or backoff runs out; `204` at the end of the wait.
+  Waiters are served one item each in arrival order (`claim_waiters.py`): one
+  item wakes one waiter. Ending a run releases its waits. Counters
+  `queue_claim_requests|waits|wait_timeouts|handoffs`, `/health`
+  `queue_claim_waiters`. MCP `claim_work(wait_seconds)`; runner `--wait`
+  (falls back to `--poll` against a bus that answers at once).
+- `priority` (-100..100, default 0, `400` outside): claims take the highest
+  first, FIFO within a priority, on both stores; kept through nack, lease
+  expiry, dead letter and redrive. SQLite `priority` column + index
+  `idx_messages_claim (queue, status, priority DESC, seq)`, old files
+  backfilled from the body. MCP `assign_work(priority)`; orchestration step
+  priority clamped onto the item.
+- Swarm harness: agents long-poll (`--wait`, default 2 s); an idle phase
+  (agents up 1 s before any work) and 6 urgent items posted halfway. Default
+  run (8 agents, 147 good + 4 poison items), two runs per cell:
+
+  | store | mode | claim calls | per item | empty | during 1 s idle |
+  | --- | --- | --- | --- | --- | --- |
+  | memory | poll (20 ms) | 828–940 | 5.5–6.3 | 359–430 | 311–358 |
+  | memory | long-poll | 543–578 | 3.6–3.8 | 6 | 8 |
+  | sqlite | poll (20 ms) | 884–896 | 5.9 | 377–396 | 325–343 |
+  | sqlite | long-poll | 440–455 | 2.9–3.0 | 6 | 8 |
+
+  Most remaining calls are real deliveries (lock-conflict hand-backs). Urgent
+  items jumped by a waiting low-priority item: 0 in every run; a mutation
+  that makes claims FIFO again fails the harness (55 and 36 jumps). Time to
+  finish the work is unchanged (about 5–6 s); a long-polling run ends up to
+  one wait later because agents finish their last wait.
+- Harness fix: a zombie whose claim was not the item's first delivery acked
+  at once (its "someone else has it" check counted earlier deliveries); it
+  now waits for a delivery after its own. Seen 3 times in 12 polling runs
+  with the idle phase.
+- Gates: `pytest -q` 371 passed (286 before); `scripts/bus_smoke.sh` 23/23
+  locally on both stores (new: claim long-poll, priority order).
+
+### Directed routing (2026-12-12, PR #36, merged into `dev`)
+
+- Claims and reads honour `recipient` / `group`. `recipient` is a handle
+  (any run of that agent) or one run's actor; groups are declared in
+  `groups` at `/agents/register` and fixed for the run. Identity from the run
+  token only; a shared-token caller claims unaddressed items only and reads
+  everything.
+- Unroutable items (no active run that matches and may claim the queue) stay
+  queued: `routable:false` on the post, `GET /bus/queues/unroutable`,
+  `queue_unroutable_count` on `/health`, `POST /bus/queues/route` to
+  re-address. Never dead-lettered for lack of a member.
+- Both stores; SQLite files from older buses get the routing columns
+  backfilled from the JSON body. MCP `assign_work` + `BUS_AGENT_GROUPS`, A2A
+  `metadata.recipient/group`, orchestration step metadata, runner `--group`.
+- Gates: `pytest -q` 286 passed (235 before); swarm routing scenario on both
+  stores (8 agents; 8 direct, 16 group, 1 unroutable item among 60; 0
+  misrouted, every item exactly once); a mutation that drops routing from
+  claims fails the harness (29 misrouted); `scripts/bus_smoke.sh` 21/21
+  locally (new routing check).
 
 ### Phase 1 facts
 

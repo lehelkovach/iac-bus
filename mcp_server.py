@@ -43,6 +43,9 @@ An unexpanded ``${VAR}`` placeholder (what Claude Code leaves in a .mcp.json
   BUS_RUN_REGISTER  "1" (default) registers a run at startup and sends its
                     run token, so the bus derives this agent's identity;
                     "0" keeps the Phase 2 behaviour (shared token + name)
+  BUS_AGENT_GROUPS  comma-separated routing groups this session joins when it
+                    registers its run, e.g. "reviewers,docs": work and
+                    messages addressed to one of them reach it
 
 Identity: at startup the adapter calls POST /agents/register with
 BUS_AGENT_ID as the handle and the shared token. The bus returns a run token
@@ -238,6 +241,7 @@ class Config:
     approval_for: Tuple[str, ...] = DEFAULT_APPROVAL_FOR
     auto_status: bool = True
     work_message_id: str = ""
+    groups: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.agent_handle:
@@ -274,6 +278,7 @@ class Config:
             approval_for=approval_for,
             auto_status=(get("BUS_AUTO_STATUS") or "1").lower() not in _FALSEY,
             work_message_id=get("BUS_WORK_MESSAGE_ID"),
+            groups=tuple(g.strip() for g in get("BUS_AGENT_GROUPS").split(",") if g.strip()),
         )
 
 
@@ -371,7 +376,7 @@ def _in_seconds(ts: Optional[float]) -> Optional[int]:
 
 
 def _compact_message(msg: Dict[str, Any]) -> Dict[str, Any]:
-    keep = ("id", "ts", "sender", "type", "message", "recipient", "conversation_id", "reply_to")
+    keep = ("id", "ts", "sender", "type", "message", "recipient", "group", "conversation_id", "reply_to")
     return {k: msg[k] for k in keep if msg.get(k) not in (None, "")}
 
 
@@ -430,18 +435,16 @@ class BusTools:
         return self.identity_source
 
     def _register(self) -> bool:
-        status, data = self.client.request(
-            "POST",
-            "/agents/register",
-            {
-                "handle": self.config.agent_handle,
-                "role": "coding-agent",
-                "medium": "ide",
-                "purpose": f"MCP adapter in {self.repo}",
-                "run_ttl_seconds": RUN_TTL_SECONDS,
-            },
-            use_shared_token=True,
-        )
+        body: Dict[str, Any] = {
+            "handle": self.config.agent_handle,
+            "role": "coding-agent",
+            "medium": "ide",
+            "purpose": f"MCP adapter in {self.repo}",
+            "run_ttl_seconds": RUN_TTL_SECONDS,
+        }
+        if self.config.groups:
+            body["groups"] = list(self.config.groups)
+        status, data = self.client.request("POST", "/agents/register", body, use_shared_token=True)
         if status == 201 and isinstance(data, dict) and data.get("run_token"):
             self.client.run_token = data["run_token"]
             self._adopt_run(data["run"], data["actor"])
@@ -733,21 +736,23 @@ class BusTools:
         except (BusError, ValueError):
             pass
 
-    def claim_work(self, queue: str, lease_seconds: int = 300) -> Dict[str, Any]:
-        status, data = self.client.request(
-            "POST",
-            "/bus/queues/claim",
-            {"queue": queue, "worker": self.agent_id, "lease_seconds": lease_seconds},
-        )
+    def claim_work(self, queue: str, lease_seconds: int = 300, wait_seconds: int = 0) -> Dict[str, Any]:
+        wait = _clamp_wait(wait_seconds)
+        body: Dict[str, Any] = {"queue": queue, "worker": self.agent_id, "lease_seconds": lease_seconds}
+        if wait:
+            body["wait_seconds"] = wait
+        status, data = self.client.request("POST", "/bus/queues/claim", body, wait_seconds=wait)
         if status == 204:
-            return {"claimed": False, "queue": queue}
+            return {"claimed": False, "queue": queue, **({"waited_seconds": wait} if wait else {})}
         if status != 200:
             raise BusError(f"claim failed ({status}): {data}")
         msg = data["message"]
         with self._mutex:
             self._claims[msg["id"]] = {"queue": queue, "lease_id": msg["lease_id"]}
         self._auto_status("running", f"claimed work {msg['id']} from queue {queue}")
+        addressed = {k: msg[k] for k in ("recipient", "group") if msg.get(k)}
         return {
+            **({"addressed_to": addressed} if addressed else {}),
             "claimed": True,
             "queue": queue,
             "message_id": msg["id"],
@@ -805,11 +810,52 @@ class BusTools:
                 "next": "The lease is gone: another agent may claim this work. Stop and claim_work again."}
 
     def nack_work(self, message_id: str, requeue: bool = True, reason: str = "", lease_id: str = "",
-                  queue: str = "") -> Dict[str, Any]:
+                  queue: str = "", untried: bool = False, retry_after_seconds: float = -1) -> Dict[str, Any]:
         extra: Dict[str, Any] = {"requeue": requeue}
         if reason:
             extra["reason"] = reason
+        if untried:
+            extra["count_attempt"] = False
+        if retry_after_seconds >= 0:
+            extra["delay_seconds"] = retry_after_seconds
         return self._finish_work("/bus/queues/nack", message_id, lease_id, queue, extra)
+
+    def assign_work(
+        self,
+        queue: str,
+        task: str,
+        recipient: str = "",
+        group: str = "",
+        data: Optional[Dict[str, Any]] = None,
+        max_attempts: int = 0,
+        priority: int = 0,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "channel": "work",
+            "queue": queue,
+            "sender": self.agent_id,
+            "type": "task",
+            "message": {"instructions": task, "data": data} if data else {"instructions": task},
+        }
+        if recipient:
+            body["recipient"] = recipient
+        if group:
+            body["group"] = group
+        if max_attempts:
+            body["max_attempts"] = max_attempts
+        if priority:
+            body["priority"] = priority
+        status, reply = self.client.request("POST", "/bus/messages", body)
+        if status != 201:
+            raise BusError(f"assign_work failed ({status}): {reply}")
+        out: Dict[str, Any] = {"assigned": True, "queue": queue, "message_id": reply["message"]["id"],
+                               "routable": reply.get("routable", True)}
+        if recipient or group:
+            out["addressed_to"] = {k: v for k, v in (("recipient", recipient), ("group", group)) if v}
+        if not out["routable"]:
+            out["next"] = ("No live agent can take this yet. It stays queued until one registers with that "
+                           "handle or group; it is not lost.")
+        return out
 
     # ---------------------------------------------------------- messages
 
@@ -822,6 +868,7 @@ class BusTools:
         conversation_id: str = "",
         reply_to: str = "",
         data: Optional[Dict[str, Any]] = None,
+        group: str = "",
     ) -> Dict[str, Any]:
         body_message: Any = {"text": message, "data": data} if data else message
         msg = self._post_message({
@@ -830,6 +877,7 @@ class BusTools:
             "message": body_message,
             "type": type,
             "recipient": recipient,
+            "group": group,
             "conversation_id": conversation_id,
             "reply_to": reply_to,
         })
@@ -1049,8 +1097,18 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "acquire_lock before editing it."
     ),
     "claim_work": (
-        "Take the next work item from a bus queue under a lease. Call ack_work when it is done or "
-        "nack_work to hand it back. Acquire locks on the files the work touches before editing them."
+        "Take the next work item from a bus queue under a lease. You only get items addressed to nobody, "
+        "to you, or to a group you belong to; addressed_to says which; urgent (higher-priority) items come "
+        "first. With wait_seconds (max 30) it waits for an item instead of returning claimed=false at once: "
+        "use it rather than calling claim_work in a loop. Call ack_work when it is done or nack_work to hand "
+        "it back. Acquire locks on the files the work touches before editing them."
+    ),
+    "assign_work": (
+        "Put a work item on a bus queue for other agents: task is the instruction, data optional details. "
+        "Set recipient to an agent's handle (or one session's full id) or group to a group name to hand it "
+        "to that agent or group only; leave both empty for anyone. priority (-100 to 100, default 0) puts "
+        "urgent work ahead of older, lower-priority items. routable=false means no such agent is "
+        "connected yet: the item waits for one and is not lost."
     ),
     "renew_work": (
         "Extend the lease on a claimed work item when the work will take longer than the lease (default 300 s). "
@@ -1059,16 +1117,21 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "ack_work": (
         "Mark a claimed work item as done. Pass result: a short summary of what you did (files changed, "
         "outcome); when the work came from an A2A task it is returned to the requester as the task's "
-        "artifact. Release the locks you took for it as well."
+        "artifact, and for one child of a fan-out job (type orchestration.child.assign) it is joined into "
+        "the job's results (at most 4 KB by default; a larger result is refused and the item stays yours). "
+        "Release the locks you took for it as well."
     ),
     "nack_work": (
         "Hand a claimed work item back to the queue (requeue=true, the default) or drop it "
         "(requeue=false), for example when you are blocked or it is not yours to do. Give a reason; when "
-        "you drop an A2A task it is returned to the requester."
+        "you drop an A2A task it is returned to the requester. Each hand-back counts as a failed attempt "
+        "and an item that runs out of attempts is dead-lettered; set untried=true when you never started "
+        "it (e.g. its files are locked), and retry_after_seconds to keep it from coming straight back."
     ),
     "post_message": (
         "Post a message to a bus channel for other agents or humans: progress, a blocker, a handoff, or "
-        "a note to the agent holding a lock you need (set recipient to its id)."
+        "a note to the agent holding a lock you need (set recipient to its id). With recipient or group "
+        "set, only that agent or group (and you) can read it."
     ),
     "read_messages": (
         "Read messages on a bus channel. Without since_id it continues after the last message this "
@@ -1124,9 +1187,10 @@ def build_server(tools: BusTools):
 
     from version import get_version
 
+    groups = f", in groups {', '.join(tools.config.groups)}" if tools.config.groups else ""
     instructions = (
         f"{LOCK_RULE} Your identity on the bus is {tools.agent_id} in repo {tools.repo} "
-        f"(identity source: {tools.identity_source}). Workflow: "
+        f"(identity source: {tools.identity_source}){groups}. Workflow: "
         "report_status(running) -> acquire_lock(path) -> edit -> check_lock(path) -> commit -> "
         "release_lock(path). Ask with request_decision before risky or irreversible steps. When you "
         "finish: release_lock(all=true) and report_status(completed)."
